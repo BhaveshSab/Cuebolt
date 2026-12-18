@@ -1,0 +1,37 @@
+{
+  "name": "skydive-operation-theater",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "benchmark": "tsx scripts/benchmark.ts",
+    "agent:host": "tsx agent/index.ts",
+    "agent:test": "tsx --test agent/adapters.test.ts agent/runtime.test.ts agent/executors.test.ts",
+    "agent:test:webrtc": "tsx --test agent/webrtc.test.ts",
+    "test": "tsx --test src/engine/*.test.ts",
+    "test:all": "npm test && npm run agent:test && npm run agent:test:webrtc",
+    "smoke:real": "node scripts/smoke-real.mjs",
+    "diagnostics:summary": "node scripts/summarize-diagnostics.mjs"
+  },
+  "dependencies": {
+    "@webrtc-node/webrtc": "^0.3.6",
+    "dotenv": "^18.0.10",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.23.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^4.3.4",
+    "playwright": "^1.66.1",
+    "tsx": "^4.19.2",
+    "typescript": "~5.7.2",
+    "vite": "^6.1.0"
+  }
+}

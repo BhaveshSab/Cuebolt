@@ -1,0 +1,201 @@
+{
+  "measuredAt": "2026-12-18T12:50:48.417Z",
+  "iterations": 7,
+  "config": {
+    "thinkMs": 600,
+    "chunkMs": 80,
+    "fragmentsPerCommand": 3,
+    "executeMs": 45,
+    "frameIntervalMs": 33.333333333333336,
+    "minInferenceIntervalMs": 500
+  },
+  "concurrent": {
+    "firstActionP50": 886.501448,
+    "firstActionP95": 888.2202079999997,
+    "totalP50": 901.3535459999985,
+    "framesCoalescedP50": 27,
+    "inferencesP50": 2,
+    "staleDroppedP50": 0
+  },
+  "sequential": {
+    "firstActionP50": 1162.438314,
+    "firstActionP95": 1165.152005,
+    "totalP50": 1197.755292,
+    "framesCoalescedP50": 0,
+    "inferencesP50": 1,
+    "staleDroppedP50": 0
+  },
+  "improvementPct": 23.737764204492663,
+  "targetMet": true,
+  "runs": [
+    {
+      "mode": "concurrent",
+      "firstActionMs": 886.368418,
+      "totalMs": 903.4166739999998,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1162.4418470000003,
+      "totalMs": 1197.755292,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1162.438314,
+      "totalMs": 1197.761294,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 888.2202079999997,
+      "totalMs": 902.3286720000006,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 886.501448,
+      "totalMs": 900.4152839999997,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1163.838468,
+      "totalMs": 1199.1318900000006,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1161.9632009999996,
+      "totalMs": 1197.393285,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 886.7260880000013,
+      "totalMs": 902.0911479999995,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 885.8098099999988,
+      "totalMs": 899.9459939999997,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1162.189022999999,
+      "totalMs": 1197.5450569999994,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1165.152005,
+      "totalMs": 1200.4413459999996,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 884.5390800000005,
+      "totalMs": 899.7211360000001,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "concurrent",
+      "firstActionMs": 886.5453099999995,
+      "totalMs": 901.3535459999985,
+      "framesSeen": 29,
+      "framesCoalesced": 27,
+      "inferencesStarted": 2,
+      "inferencesCancelled": 1,
+      "commandsStreamed": 1,
+      "commandsExecuted": 1,
+      "staleDropped": 0
+    },
+    {
+      "mode": "sequential",
+      "firstActionMs": 1161.9752609999996,
+      "totalMs": 1197.259388999999,
+      "framesSeen": 1,
+      "framesCoalesced": 0,
+      "inferencesStarted": 1,
+      "inferencesCancelled": 0,
+      "commandsStreamed": 2,
+      "commandsExecuted": 2,
+      "staleDropped": 0
+    }
+  ],
+  "note": "Same scripted model and virtual executor; timing starts at final intent. Sequential waits for the full two-command stream; concurrent executes the first complete command and may cancel its stale tail. Measures orchestration, not model quality, network jitter, or physical OS input."
+}

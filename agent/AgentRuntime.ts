@@ -1,0 +1,438 @@
+import { createHash } from 'node:crypto';
+import { SkyDiveEngine, commandStaleReason } from '../src/engine/SkyDiveEngine';
+import type { Command, EngineEvent, ScreenFrame } from '../src/engine/types';
+import type { FramePacket, HostControlMessage } from '../src/shared/realProtocol';
+import type { AgentConfig } from './config';
+import { validateLiveConfig } from './config';
+import { DeepgramStt } from './DeepgramStt';
+import { DryRunModel } from './DryRunModel';
+import { DryRunExecutor, WindowsNativeExecutor, type NativeSnapshot, type NativeSnapshotProvider } from './Executors';
+import { GeminiModelAdapter, type GeminiUsage } from './GeminiModelAdapter';
+
+export interface ActionTiming {
+  commandId: string;
+  type: Command['type'];
+  target?: string;
+  ok: boolean;
+  intentRevision: number;
+  intentAt: number;
+  frameAt: number;
+  commandCompletedAt: number;
+  actionAt: number;
+  finalIntentToActionMs: number;
+  latestStimulusToActionMs: number;
+  detail: string;
+}
+
+interface RuntimeMetrics {
+  framesReceived: number;
+  audioPacketsReceived: number;
+  audioPacketsDropped: number;
+  frameTransportMs: number[];
+  actionTimings: ActionTiming[];
+  usage: GeminiUsage;
+  mode: 'dry-run' | 'live';
+  nativeState?: string;
+  engine?: unknown;
+}
+
+/** Owns real adapters and bridges WebRTC input to the existing four-loop engine. */
+export class AgentRuntime {
+  private engine: SkyDiveEngine | null = null;
+  private executor: (NativeSnapshotProvider & { validate(command: Command, frame: ScreenFrame): boolean; execute(command: Command, frame: ScreenFrame): Promise<void>; close(): void }) | null = null;
+  private stt: DeepgramStt | null = null;
+  private nativePoll: ReturnType<typeof setInterval> | null = null;
+  private nativeSnapshot: NativeSnapshot | null = null;
+  private nativeSnapshotBusy = false;
+  private lifecycleGeneration = 0;
+  private lastNativeErrorAt = 0;
+  private latestPacket: FramePacket | null = null;
+  private lastSemanticHash = '';
+  private uiVersion = 0;
+  private running = false;
+  private lifecycle: Promise<void> = Promise.resolve();
+  private approvals = new Map<string, { resolve: (approved: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
+  private metrics: RuntimeMetrics;
+  private sendControl: (message: HostControlMessage) => void = () => undefined;
+  private readonly config: AgentConfig;
+
+  constructor(config: AgentConfig) {
+    this.config = config;
+    this.metrics = this.freshMetrics();
+  }
+
+  setControlSender(sender: (message: HostControlMessage) => void): void {
+    this.sendControl = sender;
+  }
+
+  get mode(): 'dry-run' | 'live' {
+    return this.config.dryRun ? 'dry-run' : 'live';
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  get nativeState(): string {
+    if (this.config.dryRun) return 'disabled';
+    if (!this.running) return 'stopped';
+    if (!this.nativeSnapshot) return 'waiting-for-native-snapshot';
+    return this.nativeSnapshot.truncated ? 'incomplete-input-disabled' : 'ready';
+  }
+
+  start(): Promise<void> {
+    return this.enqueueLifecycle(() => this.startLocked());
+  }
+
+  private async startLocked(): Promise<void> {
+    if (this.running) return;
+    const generation = ++this.lifecycleGeneration;
+    if (!this.config.dryRun) {
+      const missing = validateLiveConfig(this.config);
+      if (missing.length) throw new Error(`Live mode is not configured: ${missing.join(', ')}`);
+    }
+
+    this.metrics = this.freshMetrics();
+    this.nativeSnapshot = null;
+    this.nativeSnapshotBusy = false;
+    this.lastSemanticHash = '';
+    this.uiVersion = 0;
+    this.lastNativeErrorAt = 0;
+    let model;
+    if (this.config.dryRun) {
+      model = new DryRunModel();
+      this.executor = new DryRunExecutor((command, ok, detail) => this.recordAction(command, ok, detail));
+    } else {
+      model = new GeminiModelAdapter({
+        apiKey: this.config.gemini.apiKey,
+        model: this.config.gemini.model,
+        baseUrl: this.config.gemini.baseUrl,
+        cachedContent: this.config.gemini.cachedContent,
+        thinkingBudget: this.config.gemini.thinkingBudget,
+        onUsage: (usage) => {
+          if (generation === this.lifecycleGeneration) this.metrics.usage = usage;
+        },
+      });
+      this.executor = new WindowsNativeExecutor(
+        this.config.windowsAgentPath,
+        this.config.allowedTargets,
+        this.config.requireApproval,
+        (command) => this.requestApproval(command),
+        (command, ok, detail) => {
+          if (generation === this.lifecycleGeneration) this.recordAction(command, ok, detail);
+        },
+        (command) => {
+          if (generation !== this.lifecycleGeneration) {
+            const error = new Error('Session changed before native input');
+            error.name = 'StaleCommandError';
+            throw error;
+          }
+          this.assertCommandCurrent(command);
+        },
+      );
+      this.stt = new DeepgramStt({
+        apiKey: this.config.deepgram.apiKey,
+        model: this.config.deepgram.model,
+        endpointingMs: this.config.deepgram.endpointingMs,
+      });
+      this.stt.onTranscript = (update) => {
+        if (generation !== this.lifecycleGeneration) return;
+        this.sendControl({ type: 'transcript', ...update });
+        // STT callbacks can arrive after the target changes or disconnects.
+        // Never feed them into an engine that is no longer safely targeted.
+        if (!this.running || (!this.config.dryRun && this.nativeState !== 'ready')) return;
+        this.engine?.pushAudio({ text: update.text, final: update.final, at: Date.now() });
+      };
+      this.stt.onStatus = (state) => {
+        if (generation === this.lifecycleGeneration) this.sendControl({ type: 'status', state: `stt:${state}` });
+      };
+      this.stt.onError = (error) => {
+        if (generation === this.lifecycleGeneration) this.sendControl({ type: 'host-error', message: `STT: ${error.message}` });
+      };
+      try {
+        await this.stt.connect();
+        // Verify the helper protocol now, but do not require the browser console's
+        // own foreground snapshot. Spatial input stays disabled until a stable
+        // snapshot of the actual target window arrives on the native poll.
+        await this.executor!.ping();
+      } catch (error) {
+        await this.stopLocked();
+        throw error;
+      }
+    }
+
+    this.engine = new SkyDiveEngine({
+      model,
+      executor: this.executor,
+      now: () => Date.now(),
+      minInferenceIntervalMs: 500,
+      onEvent: (event) => this.forwardEvent(event),
+    });
+    this.engine.start();
+    this.running = true;
+    if (this.config.dryRun) {
+      // Explicitly synthetic: allows typed transport tests without camera/mic permission.
+      this.lastSemanticHash = 'dry-run-static-ui';
+      this.uiVersion = 1;
+      this.engine.pushFrame({
+        frameId: 0,
+        capturedAt: Date.now(),
+        uiVersion: 1,
+        semanticHash: 'dry-run-static-ui',
+        scene: { name: 'dry-run', title: 'Synthetic dry-run frame', elements: [], status: 'idle' },
+      });
+    }
+    if (!this.config.dryRun) {
+      this.nativePoll = setInterval(() => void this.refreshNativeSnapshot(generation), 500);
+      void this.refreshNativeSnapshot(generation);
+    }
+    this.sendControl({
+      type: 'ready',
+      dryRun: this.config.dryRun,
+      native: this.nativeState,
+      model: this.config.dryRun ? 'loopback' : this.config.gemini.model,
+      stt: this.config.dryRun ? 'typed-input-only' : this.config.deepgram.model,
+    });
+  }
+
+  pushFrame(packet: FramePacket): void {
+    if (!this.running || !this.engine) return;
+    this.latestPacket = packet;
+    this.metrics.framesReceived += 1;
+    const transport = Date.now() - packet.capturedAt;
+    if (Number.isFinite(transport) && transport >= 0 && transport < 300_000) {
+      this.metrics.frameTransportMs.push(transport);
+      if (this.metrics.frameTransportMs.length > 256) this.metrics.frameTransportMs.shift();
+    }
+    this.acceptFrame(packet);
+    if (this.metrics.framesReceived % 30 === 0) this.publishMetrics();
+  }
+
+  private acceptFrame(packet: FramePacket): void {
+    if (!this.engine) return;
+    // Hold live frames until UI Automation can supply matching target semantics.
+    // The latest packet remains stored and is released when a stable snapshot arrives.
+    if (!this.config.dryRun && (!this.nativeSnapshot || this.nativeSnapshot.truncated)) return;
+    const jpegHash = createHash('sha256').update(packet.jpeg).digest('hex');
+    const semanticHash = this.nativeSnapshot?.semanticHash ?? (this.config.dryRun ? 'dry-run-static-ui' : jpegHash);
+    if (semanticHash !== this.lastSemanticHash) {
+      this.lastSemanticHash = semanticHash;
+      this.uiVersion += 1;
+    }
+    const capturedAt = Math.abs(Date.now() - packet.capturedAt) < 300_000 ? packet.capturedAt : Date.now();
+    const frame: ScreenFrame = {
+      frameId: packet.frameId,
+      capturedAt,
+      uiVersion: this.uiVersion,
+      semanticHash,
+      scene: this.nativeSnapshot?.scene ?? {
+        name: this.config.dryRun ? 'dry-run' : 'shared-screen',
+        title: this.config.dryRun ? 'Dry-run shared screen' : 'Shared screen',
+        subtitle: 'Waiting for native accessibility snapshot',
+        elements: [],
+        status: 'idle',
+      },
+      media: {
+        width: packet.width,
+        height: packet.height,
+        encoding: 'jpeg',
+        data: packet.jpeg,
+      },
+    };
+    this.engine.pushFrame(frame);
+  }
+
+  pushAudio(data: ArrayBuffer | ArrayBufferView): void {
+    if (!this.running) return;
+    this.metrics.audioPacketsReceived += 1;
+    if (!this.config.dryRun && this.nativeState !== 'ready') {
+      // Do not queue speech that was spoken before the target became ready.
+      this.metrics.audioPacketsDropped += 1;
+      return;
+    }
+    if (this.config.dryRun || !this.stt) {
+      this.metrics.audioPacketsDropped += 1;
+      return;
+    }
+    if (!this.stt.send(data)) this.metrics.audioPacketsDropped += 1;
+  }
+
+  instruction(text: string): void {
+    const cleaned = text.trim().slice(0, 4096);
+    if (!cleaned || !this.engine || !this.running) return;
+    if (!this.config.dryRun && this.nativeState !== 'ready') return;
+    this.engine.pushAudio({ text: cleaned, final: true, at: Date.now() });
+    this.sendControl({ type: 'transcript', text: cleaned, final: true });
+  }
+
+  approval(commandId: string, approved: boolean): void {
+    const pending = this.approvals.get(commandId);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.approvals.delete(commandId);
+    pending.resolve(approved);
+  }
+
+  getMetrics(): RuntimeMetrics {
+    return {
+      ...this.metrics,
+      frameTransportMs: [...this.metrics.frameTransportMs],
+      actionTimings: this.metrics.actionTimings.map((timing) => ({ ...timing })),
+      nativeState: this.nativeState,
+      engine: this.engine?.getSnapshot(),
+    };
+  }
+
+  publishMetrics(): void {
+    this.sendControl({ type: 'metrics', metrics: this.getMetrics() });
+  }
+
+  stop(): Promise<void> {
+    return this.enqueueLifecycle(() => this.stopLocked());
+  }
+
+  private enqueueLifecycle(operation: () => Promise<void>): Promise<void> {
+    const result = this.lifecycle.then(operation);
+    this.lifecycle = result.catch(() => undefined);
+    return result;
+  }
+
+  private async stopLocked(): Promise<void> {
+    this.running = false;
+    this.lifecycleGeneration += 1;
+    this.nativeSnapshotBusy = false;
+    if (this.nativePoll) clearInterval(this.nativePoll);
+    this.nativePoll = null;
+    for (const pending of this.approvals.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(false);
+    }
+    this.approvals.clear();
+    await this.engine?.stop();
+    this.engine = null;
+    this.stt?.close();
+    this.stt = null;
+    this.executor?.close();
+    this.executor = null;
+    this.nativeSnapshot = null;
+    this.latestPacket = null;
+  }
+
+  private assertCommandCurrent(command: Command): void {
+    const snapshot = this.engine?.getSnapshot();
+    const reason = command.frameSensitive !== false && !this.nativeSnapshot
+      ? 'Waiting for a stable native UI snapshot; spatial input is disabled'
+      : this.nativeSnapshot?.truncated
+        ? 'Native UI snapshot is incomplete; input is disabled'
+        : commandStaleReason(command, snapshot?.frame ?? null, snapshot?.intent ?? null);
+    if (reason || (this.nativeSnapshot && this.nativeSnapshot.semanticHash !== command.semanticHash)) {
+      const error = new Error(reason ?? 'Native UI snapshot changed after approval');
+      error.name = 'StaleCommandError';
+      throw error;
+    }
+  }
+
+  private async refreshNativeSnapshot(generation = this.lifecycleGeneration): Promise<void> {
+    const executor = this.executor;
+    if (!executor || this.nativeSnapshotBusy || !this.running || generation !== this.lifecycleGeneration) return;
+    this.nativeSnapshotBusy = true;
+    const previousState = this.nativeState;
+    try {
+      const next = await executor.snapshot();
+      // A response from a disconnected/replaced helper must never unlock this session.
+      if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor) return;
+      const changed = this.nativeSnapshot?.semanticHash !== next.semanticHash;
+      this.nativeSnapshot = next;
+      if (changed && this.latestPacket) this.acceptFrame(this.latestPacket);
+      this.publishNativeState(previousState);
+      if (changed) this.publishMetrics();
+    } catch (error) {
+      if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor) return;
+      // Without a current accessibility snapshot, spatial execution must fail closed.
+      this.nativeSnapshot = null;
+      const now = Date.now();
+      if (now - this.lastNativeErrorAt > 2000) {
+        this.lastNativeErrorAt = now;
+        this.sendControl({ type: 'host-error', message: `Native snapshot: ${errorMessage(error)}` });
+      }
+      this.publishNativeState(previousState);
+    } finally {
+      if (generation === this.lifecycleGeneration) this.nativeSnapshotBusy = false;
+    }
+  }
+
+  private publishNativeState(previousState: string): void {
+    const state = this.nativeState;
+    if (state === previousState) return;
+    const detail = state === 'ready'
+      ? 'Stable Windows target snapshot; spatial input enabled'
+      : state === 'incomplete-input-disabled'
+        ? 'Native snapshot is incomplete; spatial input disabled'
+        : 'Waiting for a stable Windows target snapshot; spatial input disabled';
+    this.sendControl({ type: 'status', state: `native:${state}`, detail });
+    this.publishMetrics();
+  }
+
+  private requestApproval(command: Command): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.approvals.delete(command.id);
+        resolve(false);
+      }, 60_000);
+      this.approvals.set(command.id, { resolve, timer });
+      this.sendControl({
+        type: 'approval',
+        commandId: command.id,
+        label: command.label,
+        target: command.target,
+      });
+    });
+  }
+
+  private recordAction(command: Command, ok: boolean, detail: string): void {
+    const actionAt = Date.now();
+    const finalIntentToActionMs = actionAt - command.intentAt;
+    const timing: ActionTiming = {
+      commandId: command.id,
+      type: command.type,
+      target: command.target,
+      ok,
+      intentRevision: command.intentRevision,
+      intentAt: command.intentAt,
+      frameAt: command.frameAt,
+      commandCompletedAt: command.completedAt,
+      actionAt,
+      finalIntentToActionMs,
+      latestStimulusToActionMs: actionAt - Math.max(command.intentAt, command.frameAt),
+      detail: detail.slice(0, 500),
+    };
+    this.metrics.actionTimings.push(timing);
+    if (this.metrics.actionTimings.length > 256) this.metrics.actionTimings.shift();
+    this.sendControl({ type: 'action', commandId: command.id, ok, detail, latencyMs: finalIntentToActionMs });
+  }
+
+  private forwardEvent(event: EngineEvent): void {
+    this.sendControl({ type: 'event', event });
+    if (event.type === 'intent' && this.engine) {
+      const intent = this.engine.getSnapshot().intent;
+      if (intent) this.sendControl({ type: 'transcript', text: intent.text, final: intent.final, revision: intent.revision });
+    }
+    if (event.type === 'action' || event.type === 'drop') this.publishMetrics();
+  }
+
+  private freshMetrics(): RuntimeMetrics {
+    return {
+      framesReceived: 0,
+      audioPacketsReceived: 0,
+      audioPacketsDropped: 0,
+      frameTransportMs: [],
+      actionTimings: [],
+      usage: {},
+      mode: this.config.dryRun ? 'dry-run' : 'live',
+    };
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

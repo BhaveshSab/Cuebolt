@@ -1,0 +1,16 @@
+{
+  "ok": false,
+  "executedOn": "2026-12-18",
+  "environment": "Linux workspace, Node 20.20.2",
+  "command": "AGENT_TEST_STUN=off npm run agent:test:webrtc",
+  "stage": "Timed out waiting for frame/audio/control data channels to open",
+  "timeoutMs": 10000,
+  "error": "WebRTC test timed out",
+  "interpretation": "Usable host ICE candidates were unavailable in this sandbox. This is a failed host-candidate-only check, not a pass and not proof of Windows LAN behavior.",
+  "defaultStunControl": {
+    "ok": true,
+    "command": "npm run agent:test:webrtc",
+    "configuration": "stun:stun.l.google.com:19302",
+    "result": "1/1 passed; offer/answer and all three data channels"
+  }
+}

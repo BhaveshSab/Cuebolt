@@ -1,0 +1,10 @@
+{
+  "ok": true,
+  "completedAt": "2026-12-18T14:51:30.525Z",
+  "mode": "dry-run",
+  "wrongCodeRejected": true,
+  "closeCode": 1008,
+  "message": "Pairing code rejected",
+  "transport": "Node WebSocket client via Vite proxy; correct-code Chromium smoke saved separately",
+  "note": "Negative pairing smoke only; no WebRTC peer or runtime was created."
+}

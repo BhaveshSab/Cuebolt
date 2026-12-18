@@ -1,0 +1,254 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { delay } from '../src/engine/async';
+import type { Command, Executor, ScreenFrame, ScreenScene, UiElement } from '../src/engine/types';
+
+export interface NativeSnapshot {
+  semanticHash: string;
+  scene: ScreenScene;
+  capturedAt: number;
+  foregroundHwnd?: string;
+  truncated?: boolean;
+}
+
+export interface NativeSnapshotProvider {
+  ping(): Promise<void>;
+  snapshot(): Promise<NativeSnapshot>;
+  close(): void;
+}
+
+export type ApprovalHandler = (command: Command) => Promise<boolean>;
+export type NativeFence = (command: Command, frame: ScreenFrame) => void;
+
+interface PendingRequest {
+  resolve: (value: any) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** JSON-lines bridge to the trusted Windows UI Automation / input process. */
+export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private sequence = 0;
+  private pending = new Map<string, PendingRequest>();
+  private inputBuffer = '';
+  private failure: Error | null = null;
+
+  constructor(
+    private readonly executablePath: string,
+    private readonly allowedTargets: string[],
+    private readonly requireApproval: boolean,
+    private readonly approvalHandler: ApprovalHandler,
+    private readonly onAction: (command: Command, ok: boolean, detail: string) => void = () => undefined,
+    private readonly assertCurrent: NativeFence = () => undefined,
+  ) {
+    if (!executablePath) throw new Error('WINDOWS_AGENT_PATH is required');
+    if (!allowedTargets.length || allowedTargets.length > 64 || allowedTargets.some((target) => !target || target.length > 128)) {
+      throw new Error('Native allowlist must contain 1–64 targets of at most 128 characters');
+    }
+  }
+
+  private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.failure) throw this.failure;
+    if (this.child) return this.child;
+    const child = spawn(this.executablePath, ['--allowed-targets', JSON.stringify(this.allowedTargets)], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child = child;
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => this.acceptOutput(chunk));
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      // Keep diagnostics bounded and never print environment variables or keys.
+      if (chunk.trim()) console.error(`[windows-agent] ${chunk.trim().slice(0, 500)}`);
+    });
+    child.once('error', (error) => { if (this.child === child) this.fail(error); });
+    child.once('exit', (code) => {
+      if (this.child === child) this.fail(new Error(`Windows agent exited with code ${code}`));
+    });
+    return child;
+  }
+
+  private acceptOutput(chunk: string): void {
+    this.inputBuffer += chunk;
+    if (this.inputBuffer.length > 2_000_000) {
+      this.fail(new Error('Windows agent response exceeded the bounded buffer'));
+      return;
+    }
+    let newline = this.inputBuffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = this.inputBuffer.slice(0, newline).trim();
+      this.inputBuffer = this.inputBuffer.slice(newline + 1);
+      if (line) {
+        try {
+          const message = JSON.parse(line);
+          if (message.id && this.pending.has(message.id)) {
+            const pending = this.pending.get(message.id)!;
+            this.pending.delete(message.id);
+            clearTimeout(pending.timer);
+            if (message.ok === false) {
+              const error = new Error(String(message.error ?? 'Native agent request failed').slice(0, 500));
+              if (message.stale === true) error.name = 'StaleCommandError';
+              pending.reject(error);
+            } else pending.resolve(message);
+          }
+        } catch {
+          // Ignore malformed diagnostic lines; requests time out rather than acting.
+        }
+      }
+      newline = this.inputBuffer.indexOf('\n');
+    }
+  }
+
+  private request<T>(type: string, payload: Record<string, unknown>, timeoutMs = 5000): Promise<T> {
+    const child = this.ensureChild();
+    const id = `req-${++this.sequence}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        // A late response must not be mistaken for a failed action. Kill the helper
+        // so a timed-out click cannot remain queued inside the native process.
+        this.fail(new Error(`Native ${type} request timed out`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`, (error) => {
+        if (error) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(error);
+        }
+      });
+    });
+  }
+
+  async ping(): Promise<void> {
+    const response = await this.request<any>('ping', {});
+    if (response.protocol !== 1) throw new Error('Native agent returned an unsupported protocol version');
+  }
+
+  async snapshot(): Promise<NativeSnapshot> {
+    const response = await this.request<any>('snapshot', {});
+    if (typeof response.semanticHash !== 'string' || !/^[a-f0-9]{64}$/.test(response.semanticHash)) {
+      throw new Error('Native snapshot returned an invalid semantic hash');
+    }
+    if (!Array.isArray(response.elements) || response.elements.length > 256) {
+      throw new Error('Native snapshot returned an invalid element list');
+    }
+    const elements = response.elements.map((element: any): UiElement => ({
+      id: String(element.id ?? '').slice(0, 128),
+      label: String(element.label ?? element.name ?? element.id ?? '').slice(0, 256),
+        rect: {
+          x: finite(element.rect?.x),
+          y: finite(element.rect?.y),
+          width: finite(element.rect?.width),
+          height: finite(element.rect?.height),
+        },
+      kind: ['button', 'input', 'toggle', 'card'].includes(element.kind) ? element.kind : 'card',
+      enabled: element.enabled !== false,
+    })).filter((element: UiElement) => element.id && element.rect.width > 0 && element.rect.height > 0);
+    return {
+      semanticHash: response.semanticHash,
+      capturedAt: Date.now(),
+      foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
+      truncated: response.truncated === true,
+      scene: {
+        name: 'windows-live',
+        title: String(response.foregroundWindow ?? 'Windows foreground window').slice(0, 512),
+        subtitle: response.truncated === true ? 'UI Automation snapshot — INCOMPLETE; input disabled' : 'UI Automation snapshot',
+        elements,
+        status: response.truncated === true ? 'warning' : 'idle',
+      },
+    };
+  }
+
+  validate(command: Command, frame: ScreenFrame): boolean {
+    if (command.type === 'wait' || command.type === 'screenshot') return true;
+    if (command.type !== 'click' || command.frameSensitive === false) return false;
+    if (!command.target || !this.allowedTargets.includes(command.target)) return false;
+    if (command.uiVersion !== frame.uiVersion || command.semanticHash !== frame.semanticHash) return false;
+    const matches = frame.scene.elements.filter((element) => element.id === command.target);
+    return matches.length === 1 && matches[0].enabled !== false && matches[0].rect.width > 0 && matches[0].rect.height > 0;
+  }
+
+  async execute(command: Command, frame: ScreenFrame): Promise<void> {
+    if (command.type === 'wait') {
+      await delay(Math.min(1000, Number(command.text) || 35));
+      this.assertCurrent(command, frame);
+      return;
+    }
+    if (command.type === 'screenshot') {
+      await this.snapshot();
+      this.assertCurrent(command, frame);
+      return;
+    }
+    if (command.type !== 'click') throw new Error('Only allowlisted click, wait, and screenshot commands are enabled');
+
+    this.assertCurrent(command, frame);
+    if (this.requireApproval && !(await this.approvalHandler(command))) {
+      this.onAction(command, false, 'Rejected by operator');
+      throw new Error('Action rejected by operator');
+    }
+    // Approval is an await: re-fence the latest intent and UI before requesting input.
+    this.assertCurrent(command, frame);
+    const response = await this.request<any>('click', {
+      targetId: command.target,
+      expectedHash: command.semanticHash,
+    }, 10_000);
+    // The helper independently takes a fresh snapshot, checks the same hash and
+    // foreground window, hit-tests the target, and fences again before SendInput.
+    this.onAction(command, true, `Native input acknowledged at ${response.x},${response.y}; application result not yet verified`);
+  }
+
+  close(): void {
+    this.fail(new Error('Windows agent closed'));
+  }
+
+  private fail(error: Error): void {
+    if (!this.failure) this.failure = error;
+    this.inputBuffer = '';
+    this.rejectAll(this.failure);
+    const child = this.child;
+    this.child = null;
+    child?.kill();
+  }
+
+  private rejectAll(error: Error): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
+  }
+}
+
+export class DryRunExecutor implements Executor, NativeSnapshotProvider {
+  constructor(
+    private readonly onAction: (command: Command, ok: boolean, detail: string) => void = () => undefined,
+  ) {}
+
+  validate(command: Command, frame: ScreenFrame): boolean {
+    if (command.type === 'wait' || command.type === 'screenshot') return true;
+    return Boolean(command.target && frame.scene.elements.some((element) => element.id === command.target));
+  }
+
+  async execute(command: Command): Promise<void> {
+    await delay(command.type === 'wait' ? 5 : 20);
+    this.onAction(command, true, 'DRY RUN — no OS input was sent');
+  }
+
+  async ping(): Promise<void> {}
+
+  async snapshot(): Promise<NativeSnapshot> {
+    return {
+      semanticHash: 'dry-run-static-ui',
+      capturedAt: Date.now(),
+      scene: { name: 'dry-run', title: 'Dry-run shared screen', elements: [], status: 'idle' },
+    };
+  }
+
+  close(): void {}
+}
+
+function finite(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}

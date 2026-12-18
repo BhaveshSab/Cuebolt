@@ -1,0 +1,460 @@
+# Windows PC verification runbook
+
+Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce evidence, not to click “pass” regardless of the result.
+
+> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. It does **not** yet include a real same-model sequential benchmark mode or rigorous live stream-completion timestamps. It supports only allowlisted **click, wait, and screenshot** actions. If the original requirements include typing, keys, scrolling, or those missing measurements, those conditions remain **BLOCKED** until the corresponding code/tooling is added. Do not substitute the simulated benchmark.
+
+## 0. Safety and test setup
+
+1. Use a dedicated test desktop/user session with no private notifications, credentials, payment pages, messages, or sensitive files visible.
+2. Use a harmless target such as Calculator or a local test app. The agent can move the mouse and click.
+3. Run PowerShell, the host, and the target as the **same non-elevated user**. UI Automation does not cross users/integrity levels reliably.
+4. Keep one browser console connected at a time.
+5. Screen pixels, microphone audio, window titles, and UI labels can be sent to providers. **No redaction is implemented.**
+6. Keep approval enabled while learning the system. Same-PC approval can correctly invalidate a click when browser focus changes the foreground window. A second-device console needs HTTPS and suitable STUN/TURN deployment; do not expose the host directly to the LAN. Disabling approval is a controlled-demo risk decision, not a safety fix.
+
+## 1. Install and record prerequisites
+
+Install:
+
+- Node.js 20+ and npm. The sandbox was tested with Node 20.20.2; use a supported LTS for normal use and record your exact version.
+- Current Chrome or Edge.
+- .NET 8 SDK.
+- .NET 8 **Windows Desktop Runtime** (`Microsoft.WindowsDesktop.App` 8.x).
+- Provider accounts with billing/credits and locally stored Gemini/Deepgram keys. Never paste keys into chat or commit them.
+
+Open **normal, non-administrator PowerShell** and run:
+
+```powershell
+node -v
+npm -v
+dotnet --info
+dotnet --list-runtimes
+winver
+```
+
+Confirm `Microsoft.WindowsDesktop.App 8.x` appears. For an ARM64 PC, use `win-arm64` instead of `win-x64` in the native build/path steps.
+
+Record the machine honestly:
+
+```powershell
+Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores
+Get-CimInstance Win32_ComputerSystem | Select-Object Manufacturer, Model, TotalPhysicalMemory
+Get-CimInstance Win32_VideoController | Select-Object Name, CurrentHorizontalResolution, CurrentVerticalResolution
+```
+
+Save this output with the final findings, along with display scaling, monitor count, browser version, provider model names/regions, network type, and any VPN/proxy.
+
+## 2. Put the project on the PC
+
+Extract the clean project ZIP to `C:\skydive`, or copy an existing checkout there. The ZIP intentionally excludes `.env`, `node_modules`, build caches, and published binaries.
+
+```powershell
+Set-Location C:\skydive
+npm ci
+```
+
+Do not copy another machine’s `.env` or provider keys.
+
+## 3. Run automated checks
+
+```powershell
+npm run build
+npm test
+npm run agent:test
+$env:AGENT_TEST_STUN = "off"
+npm run agent:test:webrtc
+```
+
+Expected on Windows:
+
+- Build succeeds.
+- Engine: **5 passed**.
+- Adapter/runtime/native: **10 passed, 5 skipped**. The five skipped tests use a POSIX fake-helper fixture; real Windows helper checks are manual steps below.
+- Local Node WebRTC: **1 passed** when host ICE candidates work.
+- Total across those commands: **16 passed, 5 skipped**, not the Linux sandbox’s 21/21.
+
+If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
+
+```powershell
+$env:AGENT_TEST_STUN = "stun:stun.l.google.com:19302"
+npm run agent:test:webrtc
+```
+
+Record which mode passed. Do not hide a local-candidate failure by reporting only the STUN result.
+
+Build and publish the native helper:
+
+```powershell
+dotnet build ./native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release
+powershell -NoProfile -ExecutionPolicy Bypass -File ./native/WindowsAgent/build.ps1
+```
+
+Expected executable (relative path `native/WindowsAgent/publish/win-x64/Skydive.WindowsAgent.exe`):
+
+```text
+C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
+```
+
+Keep the entire publish directory together. The execution-policy bypass applies only to this local build command; do not change machine-wide policy.
+
+## 4. Verify dry-run transport and real devices safely
+
+Create a local environment file:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+For this phase set:
+
+```dotenv
+AGENT_HOST=127.0.0.1
+AGENT_PORT=8787
+AGENT_DRY_RUN=true
+AGENT_SERVE_CONSOLE=true
+AGENT_PROXY_TARGET=http://127.0.0.1:8787
+AGENT_PAIRING_CODE=replace-with-your-own-test-code
+AGENT_ICE_SERVERS=[]
+```
+
+Start two terminals from `C:\skydive`:
+
+```powershell
+# Terminal 1
+npm run agent:host
+
+# Terminal 2
+npm run dev -- --port 3000
+```
+
+Open `http://localhost:3000` → **Real agent**:
+
+1. Enter the pairing code and select **Connect dry-run**. Expect `connected`.
+2. Type `transport test`. Expect one inference, one complete wait command, one execution, and `DRY RUN — no OS input was sent`.
+3. Disconnect. Reconnect with a wrong code and confirm rejection; then use the correct code.
+4. Select **Share screen + mic**, approve the real screen and microphone, and verify the preview and counters increase. Dry-run intentionally drops microphone packets instead of transcribing them.
+5. Disconnect and confirm capture stops.
+
+Run the reproducible Chromium checks while the dry-run host and Vite are running:
+
+```powershell
+npx playwright install chromium
+$env:SMOKE_PAIRING_CODE = "replace-with-your-own-test-code"
+$env:SMOKE_RESULT_PATH = "C:\skydive\benchmarks\windows-smoke-typed.json"
+npm run smoke:real
+
+$env:SMOKE_RESULT_PATH = "C:\skydive\benchmarks\windows-smoke-capture.json"
+npm run smoke:real -- --capture
+```
+
+Run them **serially**. Expected in each JSON result:
+
+- `ok: true`, `mode: dry-run`, `errors: []`.
+- `diagnosticsActionTimings: 1`, `diagnosticsIceOmitted: true`, and `diagnosticsSensitiveKeysOmitted: true`.
+- Capture mode also has `diagnosticsJpegOmitted: true` and at least 10 encoded frames/audio packets.
+- Every tab has zero horizontal overflow.
+
+The capture smoke uses Chromium **fake devices**. It does not replace the physical-device check above.
+
+## 5. Test the real Windows helper and a harmless native click
+
+Open Calculator or another simple harmless app and keep it in the foreground. In PowerShell:
+
+```powershell
+$exe = "C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe"
+'{"id":"ping-1","type":"ping"}' | & $exe --allowed-targets '["inspect-only"]' |
+  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-ping.json
+```
+
+Expected JSON contains `"ok":true` and numeric `"protocol":1`. Any other protocol, startup error, or missing response is a **fail**; do not continue to live input.
+
+Then take a snapshot:
+
+```powershell
+'{"id":"1","type":"snapshot"}' | & $exe --allowed-targets '["inspect-only"]' |
+  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-snapshot.json
+```
+
+Inspect the JSON:
+
+- `ok` must be `true`.
+- `truncated` must be `false`.
+- `foregroundWindow` must be the intended app.
+- Choose a harmless element with a **unique** `id`. IDs are exact/case-sensitive: `AutomationId`, or `name:<Name>` when no AutomationId exists.
+- Avoid IDs containing commas/newlines and ambiguous duplicate IDs.
+
+If `truncated` is `true`, **stop**. The current helper disables input for that window; choose a simpler test window or fix the traversal rather than bypassing the fence.
+
+Set the exact unique ID and hash from that same snapshot:
+
+```powershell
+$targetId = 'PASTE_EXACT_UNIQUE_ID'
+$expectedHash = 'PASTE_64_LOWERCASE_HEX_CHARACTERS'
+if ([string]::IsNullOrWhiteSpace($targetId) -or $targetId.StartsWith('PASTE_') -or $expectedHash -cnotmatch '^[a-f0-9]{64}$') {
+  throw 'Set the real targetId and semanticHash from the snapshot first'
+}
+$allowed = ConvertTo-Json -InputObject @($targetId) -Compress
+```
+
+**No-input gate 1 — stale hash.** Expected: `ok: false`, `stale: true`, a semantic-hash error, and **no mouse movement/click**:
+
+```powershell
+$zeroHash = '0' * 64
+$request = @{
+  id = '2'
+  type = 'click'
+  targetId = $targetId
+  expectedHash = $zeroHash
+} | ConvertTo-Json -Compress
+$request | & $exe --allowed-targets $allowed |
+  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-stale-reject.json
+```
+
+**No-input gate 2 — allowlist.** Use the valid hash but an ID outside the allowlist. Expected: `ok: false`, a target-not-allowlisted error, and **no mouse movement/click**:
+
+```powershell
+$request = @{
+  id = '3'
+  type = 'click'
+  targetId = 'definitely-not-allowlisted'
+  expectedHash = $expectedHash
+} | ConvertTo-Json -Compress
+$request | & $exe --allowed-targets $allowed |
+  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-allowlist-reject.json
+```
+
+If either no-input gate fails, **stop**. Do not proceed to a valid click.
+
+**Real-input gate — manually authorized harmless click.** This direct helper request bypasses browser approval; you are manually authorizing this one action. Keep the dedicated harmless target foregrounded and expect the exact visible result (for example, Calculator displays `1`). Run only after both no-input gates pass:
+
+```powershell
+$request = @{
+  id = '4'
+  type = 'click'
+  targetId = $targetId
+  expectedHash = $expectedHash
+} | ConvertTo-Json -Compress
+$request | & $exe --allowed-targets $allowed |
+  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-click.json
+```
+
+Expected: `ok: true`, `acknowledged: true`, the same `targetId`, coordinates inside the intended target, and the **visible intended outcome**. If the hash is stale, no click should occur; retake and inspect a fresh snapshot rather than reusing the old hash. Acknowledgement without the intended visible outcome is not a task-success pass. Record any wrong click as a failure.
+
+## 6. Configure and start live mode
+
+Obtain keys and exact available model names from your provider accounts. Examples in `.env.example` are not guarantees of current account availability.
+
+Edit `.env` locally:
+
+```dotenv
+AGENT_HOST=127.0.0.1
+AGENT_PORT=8787
+AGENT_DRY_RUN=false
+AGENT_SERVE_CONSOLE=true
+AGENT_PROXY_TARGET=http://127.0.0.1:8787
+AGENT_PAIRING_CODE=use-at-least-16-random-characters
+AGENT_ICE_SERVERS=[]
+
+GEMINI_API_KEY=your-local-key
+GEMINI_MODEL=your-available-fast-multimodal-model
+GEMINI_THINKING_BUDGET=0
+DEEPGRAM_API_KEY=your-local-key
+DEEPGRAM_MODEL=your-available-streaming-model
+DEEPGRAM_ENDPOINTING_MS=300
+
+WINDOWS_AGENT_PATH=C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
+AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
+AGENT_REQUIRE_APPROVAL=true
+```
+
+- Remove `GEMINI_THINKING_BUDGET` if the selected model does not support it.
+- Use `win-arm64` in the helper path on ARM64.
+- `AGENT_ICE_SERVERS=[]` is for same-machine use only. Remote consoles need HTTPS and appropriate STUN/TURN configuration.
+- Keep `AGENT_REQUIRE_APPROVAL=true` initially. A same-PC successful click while controlling another foreground app may be impossible because focusing the browser invalidates the hash. Use a properly deployed second-device console for approved control. If you temporarily disable approval for a harmless controlled demo, you explicitly accept that no approval gate exists; otherwise mark successful same-PC clicking as untested.
+
+Start the production console:
+
+```powershell
+npm run build
+npm run agent:host
+```
+
+Open `http://127.0.0.1:8787` → **Real agent**:
+
+1. Confirm the terminal says `Mode: LIVE` and no missing configuration is reported.
+2. Enter the pairing code and select **Share screen + mic**. Share the dedicated test screen and allow the microphone.
+3. Switch to the harmless target window.
+4. Wait for **Native: ready** *and* verify **Target** shows the expected application title. The native poll runs every 500 ms. Audio or typed intent received before a complete target snapshot is ready is dropped, not queued for later execution.
+5. If the target is wrong, the snapshot is incomplete, or errors continue, **do not speak or approve an action**. Native readiness alone is not proof that the foreground title is the intended target.
+
+For same-PC target control, use voice rather than typed instructions: focusing the browser to type can change the foreground target.
+
+## 7. Execute the functional acceptance tests
+
+After every test, select **Export diagnostics** and save the JSON in a new trial folder. Exports omit JPEG bytes and credentials but may contain transcripts/UI text.
+
+| Test | Procedure | Pass evidence |
+| --- | --- | --- |
+| Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact target command, such as “Click the One button.” | Correct interim/final transcript; complete command for the exact ID; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
+| Concurrent loops | Watch capture counters during inference/execution and repeat while speaking and changing the harmless UI. | Capture continues during model/action work; events show independent frame/intent/infer/execute activity; exports contain raw timings. |
+| 30 FPS vs ~2 FPS | Export at start/end of a timed 30-second changing-UI workload. | Calculate encoded FPS from counter delta/time and inference starts delta/time. Report actual FPS; inference starts must not exceed the 500 ms minimum-interval policy. Idle inference is not expected to run continuously at 2 FPS. |
+| Latest-frame backpressure | During a slow model response, continually change the harmless UI. | `framesCoalesced` increases, newest UI version is used, old work is cancelled/fenced, and no stale action is acknowledged. |
+| Stale-coordinate rejection | After a command is generated but before execution/approval, move, resize, hide, or switch the target. | Stale/drop event increments and no visible click occurs. The zero-hash native test above must also pass. |
+| Mid-sentence barge-in | Allowlist two harmless buttons. Start “Click One,” then interrupt before endpoint with “Actually click Two.” Repeat at least 10 times. | Old inference/intent epoch is cancelled; only the final target is acted on. Any old-target click is a failure. |
+| Idle inference control | Leave the target static and the room quiet for 60 seconds after an action. Export before/after. | `inferencesStarted` and Gemini token usage do not increase. Capture may continue; background noise that creates real intent must be reported. |
+| Complete streamed commands | Inspect command/action events and provider errors; retain automated fragmented-JSON tests. | Only complete schema-valid commands execute. **BLOCKED for rigorous live proof of execution before full-stream completion** until stream-done timestamps are instrumented. |
+| Approval and rejection | With approval enabled, reject once; then change the UI before approving another. | Rejection causes no input; changed UI causes a stale drop. Successful approval requires a stable target/foreground setup. |
+| Disconnect/startup race | Disconnect immediately after Share/Connect during provider/native initialization; reconnect. Repeat 10 times. | Capture stops, runtime stops, no action occurs after disconnect, and reconnection works. |
+| DPI and monitors | Repeat successful and stale tests at different display scaling and on each available monitor. | Record scaling/monitor/coordinates and visible outcome. Any wrong click fails this test. |
+| Action coverage | Check the commands you need against the implementation. | Only allowlisted click/wait/screenshot exist. Typing/key/scroll requirements are **BLOCKED** until implemented. |
+
+## 8. Measure real concurrent latency
+
+**Retention and timing definitions:** diagnostics are bounded snapshots, not a durable audit log. They retain the last **80 browser events, 256 frame-transport samples, 256 action timings, and 128 engine latency samples**; older samples are overwritten. Export after every trial and at least every 200 actions in a long trial so overlapping exports can be deduplicated without losing earlier actions. Use only the final export for cumulative counters.
+
+- `intentAt` is host receipt of the final intent/transcript, not the start of speech.
+- `commandCompletedAt` is when the complete command is parsed and fenced.
+- `actionAt` is the executor callback/acknowledgement; `finalIntentToActionMs = actionAt − intentAt`.
+- `latestStimulusToActionMs = actionAt − max(intentAt, frameAt)` for the frame/intent used by that command.
+- `frameTransportMs` is corrected browser capture timestamp to host packet receipt; it is not end-to-end latency.
+- The summarizer aggregates only `ok: true` click timings. Failed, rejected, stale, and no-action trials do not appear in those percentiles, so always report the latency sample count and manual task-success rate together to avoid survivorship bias.
+
+1. Predeclare the metric: this project’s `finalIntentToActionMs` is **host receipt of final intent → executor acknowledgement**. Also record visible task-completion time separately if the challenge requires it.
+2. Keep model, prompt, thinking setting, target, instruction, frame workload, endpointing, DPI, and network unchanged.
+3. Run warm-ups separately, then at least **30 independent representative trials** (50+ gives a more useful tail estimate). Do not discard failed/no-action trials; report them and the success rate separately.
+4. Export after every trial into `C:\skydive\benchmarks\diagnostics`. Restart/disconnect between independent workloads where practical.
+5. Record a manual outcomes CSV at `benchmarks/outcomes.csv`: `trial,file,taskSuccess,attemptedClicks,wrongClicks,notes`. Use `true`/`false` for taskSuccess and nonnegative integers for the click counts. `attemptedClicks` means physical native click attempts, not rejected/stale commands. The summarizer cannot infer task success or wrong clicks from input acknowledgement.
+6. Run:
+
+   ```powershell
+   npm run diagnostics:summary -- ./benchmarks/diagnostics --out ./benchmarks/real-concurrent-summary.json
+   ```
+
+7. Calculate the manual outcome rates and save them:
+
+   ```powershell
+   $rows = @(Import-Csv .\benchmarks\outcomes.csv)
+   if ($rows.Count -eq 0) { throw "No outcome rows" }
+   $succeeded = @($rows | Where-Object { $_.taskSuccess.Trim().ToLower() -eq "true" }).Count
+   $attempted = ($rows | Measure-Object -Property attemptedClicks -Sum).Sum
+   $wrong = ($rows | Measure-Object -Property wrongClicks -Sum).Sum
+   if ($null -eq $attempted -or $attempted -le 0 -or $wrong -lt 0 -or $wrong -gt $attempted) { throw "Invalid click counts" }
+   [ordered]@{
+     trials = $rows.Count
+     taskSuccesses = $succeeded
+     taskSuccessRate = $succeeded / $rows.Count
+     attemptedClicks = $attempted
+     wrongClicks = $wrong
+     wrongClickRate = $wrong / $attempted
+   } | ConvertTo-Json | Set-Content .\benchmarks\real-outcome-summary.json
+   ```
+
+8. Inspect:
+   - `concurrentSuccessfulClicks.finalIntentToAction.p50Ms/p95Ms/p99Ms` and `count`.
+   - `invalidJsonFiles` and `invalidTimingCount`—resolve these before acceptance.
+   - Per-file frame transport, engine drops/stale counters, and capture counters. Use the final export for each trial when reading cumulative counters; do not sum repeated exports.
+   - `real-outcome-summary.json` alongside latency.
+
+The percentile method is nearest-rank: `sorted[ceil(p/100 × N) − 1]`. The latency target passes only when the **real concurrent p95 is < 1,000 ms** under the agreed workload and the reported task-quality results are acceptable. `targetUnder1000Ms` in the JSON covers only this concurrent latency check, not the whole assignment. Task-success rate is successful trials / all trials; wrong-click rate is wrong physical clicks / all attempted physical clicks. Meet the challenge’s predeclared quality thresholds—do not invent one after seeing results—and any wrong click in a safety test fails that test.
+
+To localize a slow trial, use each raw action timing:
+
+```text
+intent → complete command = commandCompletedAt − intentAt
+complete command → ack   = actionAt − commandCompletedAt
+total                    = finalIntentToActionMs
+```
+
+The second segment can include action-queue wait, approval, native snapshot/fencing, and input. Do not remove approval or safety checks merely to improve the number.
+
+## 9. Conditions that still cannot be marked passed
+
+- **Real same-model sequential baseline:** only the scripted sequential benchmark exists. A real mode must wait for the full model stream before execution and use the same live model/frame/intent/executor, with alternating concurrent/sequential order and raw results. Do not compare live concurrent results with the simulated sequential number.
+- **Rigorous live full-stream timing:** command/action timestamps now exist, but provider stream-completion timestamps are not yet exported. Add them before claiming live execution-before-stream-end proof.
+- **Typing, keyboard, scrolling, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted click/wait/screenshot are accepted.
+- **Atomic pixels/accessibility:** browser JPEG and native UI Automation are separate producers. Record this limitation; timestamp-matched capture remains engineering work.
+- **Redaction, human/input arbitration, durable audit, and post-action task verification:** not implemented. Manual outcome labels are required for this evaluation.
+
+## 10. Quick troubleshooting
+
+| Symptom | Checks |
+| --- | --- |
+| Live config missing | Restart the host after editing `.env`; confirm it is `C:\skydive\.env`; run `Test-Path` on `WINDOWS_AGENT_PATH`. |
+| Helper ping/startup fails | Install Microsoft.WindowsDesktop.App 8.x; keep publish files together; use the correct x64/ARM64 path; run host/target at the same integrity level. |
+| Native incomplete | Use a simpler foreground test window. Do not bypass the input disable fence. |
+| Wrong target | Wait at least one 500 ms poll; verify foreground window and the console’s **Target** title before speaking. |
+| Pairing rejected/busy | Use the exact current code, restart after `.env` changes, and disconnect the other console. |
+| WebRTC timeout | Same PC: use empty ICE servers and `AGENT_TEST_STUN=off`. Remote: HTTPS plus correct STUN/TURN/firewall configuration is required. |
+| Gemini error | Verify key, billing, model name/availability, region, and whether the model supports the configured thinking budget. |
+| Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. |
+| Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
+| Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |
+| Summarizer finds no files | Use newly exported `skydive-diagnostics-v1` files, check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
+| p95 too high | Use the timing decomposition above, STT endpointing, frame transport, and per-file drops. Report the result honestly rather than switching to the simulated benchmark. |
+
+## 11. Local demo, source, findings, and repository gate
+
+The local source and findings are present in this workspace. Repository publication and fresh-clone verification must be recorded separately. On your PC, after the applicable tests above:
+
+1. Confirm the local demo: dry-run host and Vite start, **Live lab** works, **Real agent** completes the typed dry-run smoke, and the README/runbook paths exist.
+2. Confirm `README.md`, `docs/FINDINGS.md`, `docs/VALIDATION.md`, `docs/ADAPTERS.md`, `docs/WINDOWS-RUNBOOK.md`, source, tests, and raw evidence are present. Findings must list failures and unrun conditions, not only passes.
+3. From `C:\skydive`, inspect and create the repository:
+
+   ```powershell
+   git status --short
+   git check-ignore -v .env benchmarks\diagnostics
+   git init
+   git add .
+   git ls-files .env benchmarks\diagnostics benchmarks\outcomes.csv
+   git grep --cached -n -I -E 'GEMINI_API_KEY|DEEPGRAM_API_KEY|AGENT_PAIRING_CODE' -- .
+   git diff --cached --stat
+   ```
+
+   The two `ls-files` paths must produce no output. Review the `grep` output: only empty/placeholder examples in `.env.example` are acceptable. Also review the staged diff for transcripts, UI text, screenshots, keys, tokens, and personal data. Raw diagnostics, screenshots, `.env`, `node_modules`, and native publish outputs must not be staged.
+
+4. Commit and push only after that review:
+
+   ```powershell
+   git config user.name "Your Name"
+   git config user.email "your-email@example.com"
+   git commit -m "Add Skydive prototype and validation runbook"
+   git branch -M main
+   git remote add origin https://github.com/<owner>/<repository>.git
+   git push -u origin main
+   git status --short
+   ```
+
+   Replace the placeholder remote with your real repository URL. If the remote already exists, inspect it with `git remote -v` and use `git remote set-url origin <real-url>` rather than adding a duplicate.
+
+5. Fresh-clone gate:
+
+   ```powershell
+   git clone https://github.com/<owner>/<repository>.git C:\skydive-fresh
+   Set-Location C:\skydive-fresh
+   npm ci
+   npm run build
+   npm test
+   npm run agent:test
+   $env:AGENT_TEST_STUN = "off"
+   npm run agent:test:webrtc
+   ```
+
+**Repository pass:** the push and fresh clone succeed; the fresh build/tests match the expected Windows counts; documentation and findings are present; no secrets/raw sensitive evidence are tracked; and `git status --short` is empty after commit. A local ZIP or source folder alone does not pass a required public-repository gate.
+
+## 12. Final submission evidence
+
+Include:
+
+- Exact Windows/hardware/browser/provider/network environment.
+- Automated command output and expected Windows skip explanation.
+- Dry-run smoke JSON and physical-device observations.
+- Native `protocol: 1` ping, snapshot, zero-hash stale-rejection, allowlist-rejection, and harmless-click JSON plus visible-outcome notes.
+- Live diagnostics exports and manual task-outcome/wrong-click CSV.
+- Real concurrent summary with sample count and failures included.
+- Real sequential raw results **only after that mode is implemented and run**.
+- A findings document listing passes, failures, limitations, and the exact p50/p95/p99 calculation.
+
+Until every applicable row has evidence, the honest status is **not all conditions passed**.

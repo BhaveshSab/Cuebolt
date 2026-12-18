@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "completedAt": "2026-12-18T14:51:35.018Z",
+  "node": "v20.20.2",
+  "chromium": "155.0.8059.12",
+  "baseURL": "http://127.0.0.1:3000",
+  "mode": "dry-run",
+  "captureRequested": false,
+  "status": "connected",
+  "capture": {
+    "framesCaptured": 0,
+    "framesEncoded": 0,
+    "framesDropped": 0,
+    "audioPackets": 0,
+    "audioDropped": 0
+  },
+  "engineMetrics": "Inference 1Cancelled 0Executed 1Stale 0Tokens —Intent→click p95 — · n=0",
+  "diagnosticsActionTimings": 1,
+  "diagnosticsIceOmitted": true,
+  "diagnosticsSensitiveKeysOmitted": true,
+  "diagnosticsJpegOmitted": null,
+  "overflow": {
+    "Real agent": 0,
+    "Live lab": 0,
+    "Architecture": 0,
+    "Benchmark": 0
+  },
+  "errors": [],
+  "note": "Dry-run functional smoke only; not a provider, hardware, or latency benchmark."
+}

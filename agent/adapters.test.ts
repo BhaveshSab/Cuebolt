@@ -1,0 +1,130 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES } from '../src/shared/realProtocol';
+import type { IntentState, ScreenFrame } from '../src/engine/types';
+import { DeepgramStt } from './DeepgramStt';
+import { CommandStreamParser, GeminiModelAdapter, parseCommand, readSse } from './GeminiModelAdapter';
+
+test('frame packets round-trip binary JPEG and reject inconsistent lengths', () => {
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+  const encoded = encodeFramePacket({ frameId: 42, capturedAt: 1234.5, width: 1280, height: 720, quality: 0.72, jpeg });
+  assert.equal(encoded.byteLength, FRAME_HEADER_BYTES + jpeg.byteLength);
+  const decoded = decodeFramePacket(encoded);
+  assert.equal(decoded.frameId, 42);
+  assert.equal(decoded.capturedAt, 1234.5);
+  assert.equal(decoded.width, 1280);
+  assert.deepEqual([...decoded.jpeg], [...jpeg]);
+  const corrupted = encoded.slice();
+  new DataView(corrupted.buffer).setUint32(20, 999, true);
+  assert.throws(() => decodeFramePacket(corrupted), /payload length/);
+});
+
+test('command parser handles fragmented/pretty JSON and spatial commands always remain fenced', () => {
+  const parser = new CommandStreamParser();
+  const first = '{"type":"click","target":"deploy-button","label":"Deploy","frameSensitive":false}';
+  const split = Math.floor(first.length / 2);
+  assert.deepEqual(parser.push(first.slice(0, split)), []);
+  const commands = parser.push(`${first.slice(split)}\n{\n"type":"wait","text":"20"\n}`);
+  assert.equal(commands.length, 2);
+  assert.equal(commands[0].target, 'deploy-button');
+  assert.equal(commands[0].frameSensitive, true, 'model cannot bypass spatial fencing');
+  assert.equal(commands[1].frameSensitive, false);
+  assert.equal(parseCommand({ type: 'click', target: 'x', frameSensitive: false }, 1).frameSensitive, true);
+});
+
+test('command parser rejects malformed and incomplete executable output', () => {
+  const malformed = new CommandStreamParser();
+  assert.throws(() => malformed.push('{not-json}'), /malformed JSON/);
+  const incomplete = new CommandStreamParser();
+  incomplete.push('{"type":"click","target":"x"');
+  assert.throws(() => incomplete.flush(), /incomplete/);
+  assert.throws(() => parseCommand({ type: 'click' }, 1), /requires a target/);
+  assert.throws(() => parseCommand({ type: 'shell', target: 'x' }, 1), /allowlisted/);
+});
+
+test('SSE reader handles arbitrary chunk boundaries', async () => {
+  const source = 'data: {"candidates":[{"content":{"parts":[{"text":"{\\"type\\":\\"wait\\"}"}]}}]}\n\ndata: [DONE]\n\n';
+  const bytes = new TextEncoder().encode(source);
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes.slice(0, 7));
+      controller.enqueue(bytes.slice(7, 31));
+      controller.enqueue(bytes.slice(31));
+      controller.close();
+    },
+  });
+  const events = [];
+  for await (const event of readSse(stream)) events.push(event);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].candidates[0].content.parts[0].text, '{"type":"wait"}');
+});
+
+test('Gemini adapter converts inline media and emits only complete parsed commands', async () => {
+  const command = '{"type":"click","target":"deploy-button","label":"Deploy"}';
+  const payload = {
+    candidates: [{ content: { parts: [{ text: command.slice(0, 12) }] } }],
+    usageMetadata: { totalTokenCount: 123, promptTokenCount: 100 },
+  };
+  const second = { candidates: [{ content: { parts: [{ text: command.slice(12) }] } }] };
+  const sse = `data: ${JSON.stringify(payload)}\n\ndata: ${JSON.stringify(second)}\n\n`;
+  let requestBody: any;
+  let usage: number | undefined;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    requestBody = JSON.parse(String(init?.body));
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test-key',
+    model: 'models/test-model',
+    cachedContent: 'cachedContents/test',
+    fetchImpl,
+    onUsage: (value) => { usage = value.totalTokens; },
+  });
+  const frame: ScreenFrame = {
+    frameId: 1,
+    capturedAt: Date.now(),
+    uiVersion: 1,
+    semanticHash: 'hash',
+    scene: { name: 'test', title: 'Test', elements: [{ id: 'deploy-button', label: 'Deploy', rect: { x: 0, y: 0, width: 1, height: 1 } }] },
+    media: { width: 1, height: 1, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const intent: IntentState = { text: 'Deploy', final: true, revision: 1, updatedAt: Date.now() };
+  const events = [];
+  for await (const event of adapter.stream({ frame, intent, signal: new AbortController().signal })) events.push(event);
+  const commands = events.filter((event) => event.type === 'command');
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].command.target, 'deploy-button');
+  assert.equal(usage, 123);
+  assert.equal(requestBody.cachedContent, 'cachedContents/test');
+  assert.equal(requestBody.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
+  assert.equal(requestBody.contents[0].parts[1].inlineData.data, 'AQID');
+});
+
+test('Deepgram keeps interim text non-executable and deduplicates utterance finals', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const updates: Array<{ text: string; final: boolean }> = [];
+  stt.onTranscript = (update) => updates.push(update);
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Open deploy' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Open settings' }] } }));
+  assert.deepEqual(updates.at(-1), { text: 'Open settings', final: false });
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, channel: { alternatives: [{ transcript: 'Open settings' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, channel: { alternatives: [{ transcript: 'now' }] } }));
+  assert.deepEqual(updates.at(-1), { text: 'Open settings now', final: true });
+  const count = updates.length;
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd' }));
+  assert.equal(updates.length, count, 'duplicate UtteranceEnd is suppressed');
+  assert.ok(updates.slice(0, -1).every((update) => !update.final));
+
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Deploy' }] } }));
+  assert.deepEqual(updates.at(-1), { text: 'Deploy', final: false }, 'a new utterance must not inherit the previous command');
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, channel: { alternatives: [{ transcript: 'Deploy' }] } }));
+  assert.deepEqual(updates.at(-1), { text: 'Deploy', final: true });
+
+  const beforeInterimOnlyEnd = updates.length;
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'unfinished hypothesis' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd' }));
+  assert.equal(updates.length, beforeInterimOnlyEnd + 1, 'UtteranceEnd adds no executable update for interim-only speech');
+  assert.equal(updates.at(-1)?.final, false);
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, channel: { alternatives: [{ transcript: 'Safe command' }] } }));
+  assert.deepEqual(updates.at(-1), { text: 'Safe command', final: true }, 'discarded interim text must not leak into the next utterance');
+});

@@ -1,0 +1,225 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { HostControlMessage } from '../src/shared/realProtocol';
+import type { Command } from '../src/engine/types';
+import { AgentRuntime } from './AgentRuntime';
+import type { AgentConfig } from './config';
+import type { NativeSnapshot } from './Executors';
+
+const dryRunConfig = (): AgentConfig => ({
+  host: '127.0.0.1',
+  port: 0,
+  dryRun: true,
+  pairingCode: '',
+  serveConsole: false,
+  iceServers: [],
+  gemini: { apiKey: '', model: '', baseUrl: 'https://generativelanguage.googleapis.com' },
+  deepgram: { apiKey: '', model: 'nova-3', endpointingMs: 300 },
+  windowsAgentPath: '',
+  allowedTargets: [],
+  requireApproval: true,
+});
+
+test('dry-run runtime constructs, starts, and executes a typed command without OS input', { timeout: 4000 }, async () => {
+  const runtime = new AgentRuntime(dryRunConfig());
+  const messages: HostControlMessage[] = [];
+  let actionArrived: () => void = () => undefined;
+  const action = new Promise<void>((resolve) => { actionArrived = resolve; });
+  runtime.setControlSender((message) => {
+    messages.push(message);
+    if (message.type === 'action') actionArrived();
+  });
+
+  try {
+    await runtime.start();
+    assert.equal(runtime.isRunning, true);
+    assert.equal(runtime.nativeState, 'disabled');
+    assert.equal(messages.some((message) => message.type === 'ready' && message.dryRun), true);
+    runtime.instruction('  Test typed transport  ');
+    await action;
+    const actionMessage = messages.find((message) => message.type === 'action');
+    assert.ok(actionMessage && actionMessage.type === 'action');
+    assert.equal(actionMessage.ok, true);
+    assert.match(actionMessage.detail ?? '', /DRY RUN/);
+    const transcript = messages.find((message) => message.type === 'transcript');
+    assert.ok(transcript && transcript.type === 'transcript');
+    assert.equal(transcript.text, 'Test typed transport');
+    assert.equal(runtime.getMetrics().audioPacketsDropped, 0);
+    const timings = runtime.getMetrics().actionTimings;
+    assert.equal(timings.length, 1);
+    assert.equal(timings[0].type, 'wait');
+    assert.equal(timings[0].ok, true);
+    assert.ok(timings[0].finalIntentToActionMs >= 0);
+    assert.ok(timings[0].commandCompletedAt <= timings[0].actionAt);
+  } finally {
+    await runtime.stop();
+  }
+  assert.equal(runtime.isRunning, false);
+});
+
+const hashA = 'a'.repeat(64);
+const hashB = 'b'.repeat(64);
+const hashC = 'c'.repeat(64);
+
+const liveConfig = (): AgentConfig => ({
+  ...dryRunConfig(),
+  dryRun: false,
+  gemini: { apiKey: 'test', model: 'test', baseUrl: 'https://example.invalid' },
+  deepgram: { apiKey: 'test', model: 'test', endpointingMs: 300 },
+  windowsAgentPath: 'unused-in-runtime-unit-test',
+  allowedTargets: ['deploy-button'],
+});
+
+function snapshot(hash: string, truncated = false, title = 'Harmless target'): NativeSnapshot {
+  return {
+    semanticHash: hash,
+    capturedAt: Date.now(),
+    foregroundHwnd: '42',
+    truncated,
+    scene: {
+      name: 'windows-live',
+      title,
+      elements: [{ id: 'deploy-button', label: 'Deploy', rect: { x: 0, y: 0, width: 0.1, height: 0.1 }, kind: 'button', enabled: true }],
+      status: truncated ? 'warning' : 'idle',
+    },
+  };
+}
+
+function click(hash: string, uiVersion = 1): Command {
+  return {
+    id: 'command-live', type: 'click', target: 'deploy-button', label: 'Deploy', frameSensitive: true,
+    frameId: 1, uiVersion, semanticHash: hash, intentRevision: 1,
+    intentAt: 1, frameAt: 1, completedAt: 2,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
+test('live runtime drops early audio and typed intent until a complete native snapshot is ready', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const intentChunks: unknown[] = [];
+  let sttPackets = 0;
+  internal.running = true;
+  internal.engine = {
+    pushAudio: (chunk: unknown) => intentChunks.push(chunk),
+    getSnapshot: () => ({ frame: null, intent: null }),
+    stop: async () => undefined,
+  };
+  internal.stt = { send: () => { sttPackets += 1; return true; }, close: () => undefined };
+  internal.executor = { close: () => undefined };
+
+  runtime.instruction('Click Deploy');
+  runtime.pushAudio(new Uint8Array([1]));
+  assert.equal(intentChunks.length, 0);
+  assert.equal(sttPackets, 0);
+  assert.equal(runtime.getMetrics().audioPacketsDropped, 1);
+
+  internal.nativeSnapshot = snapshot(hashC, true);
+  runtime.instruction('Click Deploy');
+  runtime.pushAudio(new Uint8Array([2]));
+  assert.equal(intentChunks.length, 0);
+  assert.equal(sttPackets, 0);
+  assert.equal(runtime.getMetrics().audioPacketsDropped, 2);
+
+  internal.nativeSnapshot = snapshot(hashA);
+  runtime.instruction('Click Deploy');
+  runtime.pushAudio(new Uint8Array([3]));
+  assert.equal(intentChunks.length, 1);
+  assert.equal(sttPackets, 1);
+  assert.equal(runtime.getMetrics().audioPacketsDropped, 2);
+  await runtime.stop();
+});
+
+test('missing, truncated, and error snapshots fence clicks across a browser-to-target transition', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const frames: any[] = [];
+  let currentFrame: any = null;
+  internal.running = true;
+  internal.engine = {
+    pushFrame: (frame: any) => { frames.push(frame); currentFrame = frame; },
+    getSnapshot: () => ({
+      frame: currentFrame,
+      intent: { text: 'Click Deploy', final: true, revision: 1, updatedAt: 1 },
+    }),
+    stop: async () => undefined,
+  };
+  internal.executor = {
+    snapshot: async () => { throw new Error('missing helper snapshot'); },
+    close: () => undefined,
+  };
+
+  await internal.refreshNativeSnapshot();
+  assert.equal(runtime.nativeState, 'waiting-for-native-snapshot');
+  assert.throws(() => internal.assertCommandCurrent(click(hashA)), { name: 'StaleCommandError' });
+
+  internal.executor.snapshot = async () => snapshot(hashC, true);
+  await internal.refreshNativeSnapshot();
+  assert.equal(runtime.nativeState, 'incomplete-input-disabled');
+  assert.throws(() => internal.assertCommandCurrent(click(hashC)), { name: 'StaleCommandError' });
+
+  const packet = { frameId: 1, capturedAt: Date.now(), width: 100, height: 100, quality: 50, jpeg: new Uint8Array([1]) };
+  runtime.pushFrame(packet);
+  assert.equal(frames.length, 0, 'pixels remain held while the native snapshot is incomplete');
+
+  internal.executor.snapshot = async () => snapshot(hashA, false, 'Browser console');
+  await internal.refreshNativeSnapshot();
+  assert.equal(runtime.nativeState, 'ready');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].scene.title, 'Browser console');
+  assert.doesNotThrow(() => internal.assertCommandCurrent(click(hashA)));
+
+  runtime.pushFrame({ ...packet, frameId: 2, jpeg: new Uint8Array([2]) });
+  internal.executor.snapshot = async () => snapshot(hashB, false, 'Harmless target');
+  await internal.refreshNativeSnapshot();
+  assert.equal(frames.at(-1).scene.title, 'Harmless target');
+  assert.throws(() => internal.assertCommandCurrent(click(hashA)), { name: 'StaleCommandError' });
+  assert.doesNotThrow(() => internal.assertCommandCurrent(click(hashB, frames.at(-1).uiVersion)));
+
+  internal.executor.snapshot = async () => { throw new Error('helper disconnected'); };
+  await internal.refreshNativeSnapshot();
+  assert.equal(runtime.nativeState, 'waiting-for-native-snapshot');
+  assert.throws(() => internal.assertCommandCurrent(click(hashB, frames.at(-1).uiVersion)), { name: 'StaleCommandError' });
+  await runtime.stop();
+});
+
+test('a late snapshot from a stopped session cannot unlock its replacement', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const oldResponse = deferred<NativeSnapshot>();
+  const newResponse = deferred<NativeSnapshot>();
+  internal.running = true;
+  internal.engine = { getSnapshot: () => ({ frame: null, intent: null }), stop: async () => undefined };
+  internal.executor = { snapshot: () => oldResponse.promise, close: () => undefined };
+  const oldGeneration = internal.lifecycleGeneration;
+  const oldRefresh = internal.refreshNativeSnapshot(oldGeneration);
+
+  await runtime.stop();
+  const newGeneration = internal.lifecycleGeneration;
+  internal.running = true;
+  internal.engine = { getSnapshot: () => ({ frame: null, intent: null }), stop: async () => undefined };
+  internal.executor = { snapshot: () => newResponse.promise, close: () => undefined };
+  const newRefresh = internal.refreshNativeSnapshot(newGeneration);
+
+  oldResponse.resolve(snapshot(hashA, false, 'Old session target'));
+  await oldRefresh;
+  assert.equal(internal.nativeSnapshot, null);
+  assert.equal(runtime.nativeState, 'waiting-for-native-snapshot');
+  assert.equal(internal.nativeSnapshotBusy, true, 'the old response must not clear the new request busy flag');
+
+  newResponse.resolve(snapshot(hashB, false, 'New session target'));
+  await newRefresh;
+  assert.equal(internal.nativeSnapshot.semanticHash, hashB);
+  assert.equal(runtime.nativeState, 'ready');
+  assert.equal(internal.nativeSnapshotBusy, false);
+  await runtime.stop();
+});

@@ -14,7 +14,7 @@ const dryRunConfig = (): AgentConfig => ({
   serveConsole: false,
   iceServers: [],
   gemini: { apiKey: '', model: '', baseUrl: 'https://generativelanguage.googleapis.com' },
-  deepgram: { apiKey: '', model: 'nova-3', endpointingMs: 300 },
+  deepgram: { apiKey: '', model: 'nova-3', endpointingMs: 300, utteranceEndMs: 1000 },
   windowsAgentPath: '',
   allowedTargets: [],
   requireApproval: true,
@@ -86,7 +86,7 @@ const liveConfig = (): AgentConfig => ({
   ...dryRunConfig(),
   dryRun: false,
   gemini: { apiKey: 'test', model: 'test', baseUrl: 'https://example.invalid' },
-  deepgram: { apiKey: 'test', model: 'test', endpointingMs: 300 },
+  deepgram: { apiKey: 'test', model: 'test', endpointingMs: 300, utteranceEndMs: 1000 },
   windowsAgentPath: 'unused-in-runtime-unit-test',
   allowedTargets: ['deploy-button'],
 });
@@ -135,7 +135,7 @@ test('live runtime drops early audio and typed intent until a complete native sn
     getSnapshot: () => ({ frame: null, intent: null }),
     stop: async () => undefined,
   };
-  internal.stt = { send: () => { sttPackets += 1; return true; }, close: () => undefined };
+  internal.stt = { send: () => { sttPackets += 1; return 'sent'; }, close: () => undefined };
   internal.executor = { close: () => undefined };
 
   runtime.instruction('Click Deploy');
@@ -143,6 +143,7 @@ test('live runtime drops early audio and typed intent until a complete native sn
   assert.equal(intentChunks.length, 0);
   assert.equal(sttPackets, 0);
   assert.equal(runtime.getMetrics().audioPacketsDropped, 1);
+  assert.equal(runtime.getMetrics().audioPacketsDroppedByReason['native-unavailable'], 1);
 
   internal.nativeSnapshot = snapshot(hashC, true);
   runtime.instruction('Click Deploy');
@@ -150,6 +151,7 @@ test('live runtime drops early audio and typed intent until a complete native sn
   assert.equal(intentChunks.length, 0);
   assert.equal(sttPackets, 0);
   assert.equal(runtime.getMetrics().audioPacketsDropped, 2);
+  assert.equal(runtime.getMetrics().audioPacketsDroppedByReason['native-incomplete'], 1);
 
   internal.nativeSnapshot = snapshot(hashA);
   runtime.instruction('Click Deploy');
@@ -242,5 +244,68 @@ test('a late snapshot from a stopped session cannot unlock its replacement', asy
   assert.equal(internal.nativeSnapshot.semanticHash, hashB);
   assert.equal(runtime.nativeState, 'ready');
   assert.equal(internal.nativeSnapshotBusy, false);
+  await runtime.stop();
+});
+
+test('runtime metrics omit frame media before control-channel JSON serialization', async () => {
+  const runtime = new AgentRuntime(dryRunConfig());
+  const internal = runtime as any;
+  internal.engine = {
+    getSnapshot: () => ({
+      running: true,
+      frame: {
+        frameId: 1,
+        capturedAt: 1,
+        uiVersion: 1,
+        semanticHash: hashA,
+        scene: { name: 'synthetic', title: 'Synthetic', elements: [] },
+        media: { width: 448, height: 509, encoding: 'jpeg', data: new Uint8Array(50_000).fill(7) },
+      },
+      intent: null,
+      stats: {},
+      activeInference: null,
+    }),
+    stop: async () => undefined,
+  };
+  let published: HostControlMessage | undefined;
+  runtime.setControlSender((message) => { published = message; });
+  runtime.publishMetrics();
+  assert.ok(published && published.type === 'metrics');
+  const metrics = published.metrics as any;
+  assert.equal(metrics.engine.frame.media, undefined);
+  assert.equal(JSON.stringify(published).includes('"media"'), false);
+  assert.ok(JSON.stringify(published).length < 10_000, 'metrics must not expand a JPEG into numeric JSON keys');
+  await runtime.stop();
+});
+
+test('host audio accounting separates native gates, STT backpressure, and stopped-session packets', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  internal.running = true;
+  internal.nativeSnapshot = snapshot(hashA);
+  internal.engine = {
+    getSnapshot: () => ({ frame: null, intent: null }),
+    stop: async () => undefined,
+  };
+  const results = ['backpressure', 'packet-too-large', 'closed'];
+  internal.stt = { send: () => results.shift() ?? 'sent', close: () => undefined };
+  internal.executor = { close: () => undefined };
+
+  runtime.pushAudio(new Uint8Array([1]));
+  runtime.pushAudio(new Uint8Array([2]));
+  runtime.pushAudio(new Uint8Array([3]));
+  let metrics = runtime.getMetrics();
+  assert.equal(metrics.audioPacketsReceived, 3);
+  assert.equal(metrics.audioPacketsDropped, 3);
+  assert.equal(metrics.audioPacketsDroppedByReason['stt-backpressure'], 1);
+  assert.equal(metrics.audioPacketsDroppedByReason['stt-packet-too-large'], 1);
+  assert.equal(metrics.audioPacketsDroppedByReason['stt-closed'], 1);
+
+  internal.running = false;
+  runtime.pushAudio(new Uint8Array([4]));
+  metrics = runtime.getMetrics();
+  assert.equal(metrics.audioPacketsReceived, 4);
+  assert.equal(metrics.audioPacketsDropped, 4);
+  assert.equal(metrics.audioPacketsDroppedByReason['not-running'], 1);
   await runtime.stop();
 });

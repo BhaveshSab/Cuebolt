@@ -1,5 +1,7 @@
 # Engineering findings
 
+For the supplied Live Test 5 exports, exact evidence limits, corrections, and retest gates, see [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md).
+
 ## 1. A 30 FPS producer and a 2 FPS model need different queue policies
 
 A FIFO is the wrong backpressure policy for perception. Thirty frames per second consumed at two inferences per second can accumulate seconds of stale context even when every frame is eventually “processed.”
@@ -27,7 +29,7 @@ The real path adds three more boundaries:
 
 Deterministic tests prove that a UI change after validation drops a virtual click, stale intent/UI after approval sends **no native click request** to the fake helper, missing/truncated/error snapshots fence runtime commands, and a late snapshot cannot unlock a replacement session.
 
-A successful click also records its target for the current intent revision. A fresh-UI inference requesting that target again is dropped as `commandsDuplicate`; different targets and failed-click retries remain allowed. Local attempts are scoped to intent + semantic frame: pending/successful/duplicate work suppresses duplicate provider work for that frame, failure/drop wakes one provider fallback, and a fresh frame can dispatch a different local next step. The exact three-click scripted deployment still reaches success. **Trade-off:** an intentional same-target repeat under one finalized intent is blocked; a distinct accepted final utterance ID creates a new epoch, while duplicate IDs/provider segment retries remain suppressed. This guard does not infer whether two identical labels on different screens are semantically different tasks.
+A successful click also records its target for the current intent revision. A fresh-UI inference requesting that target again is dropped as `commandsDuplicate`; different targets and ordinary non-fence failed-click retries remain allowed. An executor-thrown `StaleCommandError` instead blocks all automatic re-dispatch for that final intent revision until a new final transcript arrives, with no wall-clock re-arming; routine pre-execution stale-UI drops retain fresh-UI replanning. A successful untexted non-command wait suppresses UI-only replanning; timed waits retain multi-step behavior. Local attempts are scoped to intent + semantic frame: pending/successful/duplicate work suppresses duplicate provider work for that frame, ordinary failure/drop wakes one provider fallback, and a fresh frame can dispatch a different local next step. The exact three-click scripted deployment still reaches success. **Trade-off:** an intentional same-target repeat under one finalized intent is blocked; a distinct accepted final utterance ID creates a new epoch, while duplicate IDs/provider segment retries remain suppressed. This guard does not infer whether two identical labels on different screens are semantically different tasks.
 
 **Residual risk:** physical input is not transactional. A user or application can change the UI after the final native fence. Input acknowledgement also does not prove task success. Human/input arbitration and post-action verification are still required.
 
@@ -38,8 +40,9 @@ A revised instruction is a new authorization epoch. Interim edits wake the super
 Real STT introduced an additional bug during implementation: retaining finalized utterance text could append a previous command to the next utterance, and a later `UtteranceEnd` could duplicate a final intent. The adapter now:
 
 - keeps all pre-endpoint updates non-executable;
-- emits only provider-final accumulated segments at `speech_final`/`UtteranceEnd`;
-- refuses to finalize interim-only speech;
+- emits only provider-final accumulated segments at `speech_final`/`UtteranceEnd`, with `speech_final` handled independently of `is_final`;
+- requests configurable `utterance_end_ms` (default 1,000 ms) instead of handling an event that was never enabled, and ignores stale `last_word_end: -1` notifications;
+- refuses to finalize interim-only speech and clears its visible hypothesis with an empty non-final update; an unresolved interim correction at either endpoint also suppresses the older accumulated prefix rather than risking a stale click;
 - resets accepted utterance state and suppresses duplicate endpoint finals;
 - uses result start/channel identity when available to reject repeated final segments without blocking identical text at a new stream position;
 - assigns distinct runtime final-utterance IDs so intentional same-text repeats receive new intent epochs while repeated IDs stay suppressed;
@@ -79,8 +82,8 @@ The concurrent path executes the first complete command before the full stream a
 
 ## 6. What the real smoke tests actually establish
 
-- **Latest automated checkpoint: 64/64 passed.** Engine/routing/perception **22/22**; agent **41/41** covering binary framing, parsing, mocked Gemini/Vertex/media/config, successful-stream timestamps and early-body cancellation, Deepgram utterance/segment identity, HTTP/2 concurrency/abort/reset/reuse, local routing and synchronous queue-drop fallback, direct executor fencing, dry-run runtime, fake-native compact mapping/fencing, early-input dropping, snapshot transitions, and late-session races; Node WebRTC **1/1** with default STUN. These are deterministic/mocked checks except for WebRTC, not live provider or physical-input proof.
-- **Node WebRTC integration:** offer/answer and JPEG, PCM, and control messages across all three data channels passed with default Google STUN. `AGENT_TEST_STUN=off` was executed separately and timed out while opening channels in this sandbox; this is not browser or production-network proof.
+- **Latest Test 5 correction automated checkpoint: 91/91 passed.** Engine/routing/perception **27/27**; agent **63/63** covering binary framing, parsing, mocked Gemini/Vertex/media/config, non-command/indirect/post-fence behavior, successful-stream timestamps and early-body cancellation, Deepgram utterance/segment identity and endpoint boundaries, HTTP/2 concurrency/abort/reset/reuse, local routing and queue-drop fallback, direct executor fencing, dry-run runtime, fake-native compact mapping/fencing, early-input dropping, snapshot transitions, late-session races, media-free metrics, and per-reason capture/audio diagnostics; Node WebRTC **1/1** with default STUN. The requested build also passed. These are deterministic/mocked checks except for WebRTC, not live provider or physical-input proof.
+- **Node WebRTC integration:** offer/answer and JPEG, PCM, and control messages across all three data channels passed with default Google STUN at the Test 5 correction checkpoint. `AGENT_TEST_STUN=off` was executed separately and timed out while opening channels in this sandbox; this is not browser or production-network proof.
 - **Actual Chromium dry-run:** Vite `/agent` proxy → signaling → browser/Node WebRTC → runtime → typed instruction → complete command → explicit `DRY RUN — no OS input was sent` receipt.
 - **Actual Chromium capture with fake devices:** latest saved run captured 26 frames, encoded 25, dropped 6, and sent 17 audio packets with 0 audio drops. Screen preview, JPEG encoding/send, PCM worklet/send, drop counters, and disconnect worked without browser errors. Fake devices are not physical hardware.
 - **Diagnostics hygiene:** typed, capture, and correct-pairing smokes recursively asserted omission of ICE/TURN credential, username, pairing-code, and API-key fields. Capture also asserted JPEG-byte omission. Exports can still contain transcripts/UI text.
@@ -91,7 +94,7 @@ No new live Gemini/Deepgram request, physical microphone/screen test, native Win
 
 ## 7. Remaining engineering risks
 
-- **Audio backpressure:** bounded overflow can drop PCM and lose words. Metrics are present; a production jitter buffer/overlap and capture-backpressure policy is not.
+- **Audio backpressure:** bounded overflow can drop PCM and lose words. Browser/host per-reason metrics are present; a production jitter buffer/overlap and capture-backpressure policy is not. The supplied Test 5 aggregates cannot allocate the historical 29-drop increase, so a new instrumented run is required.
 - **Pixel/accessibility alignment:** latest browser JPEG and latest native snapshot are not atomic pairs. Final input fencing does not completely solve model-context mismatch.
 - **Action-queue saturation:** queues are bounded and drops observable; durable command logging and model-stream backpressure are not implemented.
 - **Conflicting human input:** version fences detect many conflicts but cannot arbitrate physical input or make it transactional.

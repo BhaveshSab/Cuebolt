@@ -6,6 +6,7 @@ const ENV_KEYS = [
   'AGENT_DRY_RUN', 'AGENT_PAIRING_CODE', 'AGENT_PORT', 'AGENT_ALLOWED_TARGETS',
   'GEMINI_MODEL', 'GEMINI_MAX_OUTPUT_TOKENS', 'GEMINI_ELEMENT_LIMIT',
   'GEMINI_BASE_URL', 'GEMINI_REGION', 'GEMINI_VERTEX_PROJECT', 'GEMINI_VERTEX_LOCATION',
+  'DEEPGRAM_ENDPOINTING_MS', 'DEEPGRAM_UTTERANCE_END_MS',
 ] as const;
 
 function isolatedEnv(run: () => void): void {
@@ -59,6 +60,21 @@ test('AI Studio regional configuration fails closed instead of inventing a hostn
   isolatedEnv(() => {
     process.env.GEMINI_REGION = 'us';
     assert.throws(() => loadConfig(), /use GEMINI_BASE_URL/);
+  });
+});
+
+test('Deepgram keeps endpointing configurable and bounds the utterance-end word gap', () => {
+  isolatedEnv(() => {
+    assert.equal(loadConfig().deepgram.endpointingMs, 300);
+    assert.equal(loadConfig().deepgram.utteranceEndMs, 1000);
+    process.env.DEEPGRAM_ENDPOINTING_MS = '450';
+    process.env.DEEPGRAM_UTTERANCE_END_MS = '1500';
+    assert.equal(loadConfig().deepgram.endpointingMs, 450);
+    assert.equal(loadConfig().deepgram.utteranceEndMs, 1500);
+    for (const value of ['999', '5001', '1.5', 'not-a-number']) {
+      process.env.DEEPGRAM_UTTERANCE_END_MS = value;
+      assert.throws(() => loadConfig(), /DEEPGRAM_UTTERANCE_END_MS must be an integer from 1000 to 5000/);
+    }
   });
 });
 

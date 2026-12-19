@@ -5,18 +5,49 @@ export interface DeepgramOptions {
   apiKey: string;
   model?: string;
   endpointingMs?: number;
+  /** Server-side word-gap boundary. Deepgram documents 1,000–5,000 ms. */
+  utteranceEndMs?: number;
   url?: string;
   webSocketFactory?: (url: string, options: { headers: Record<string, string> }) => WebSocket;
 }
+
+export type DeepgramSendResult = 'sent' | 'closed' | 'packet-too-large' | 'backpressure';
 
 interface DeepgramResult {
   type?: string;
   is_final?: boolean;
   speech_final?: boolean;
+  last_word_end?: number;
   /** Present on normal Deepgram result segments; used only for duplicate detection. */
   start?: number;
   channel_index?: number | number[];
   channel?: { alternatives?: Array<{ transcript?: string }> };
+}
+
+function validateUtteranceEnd(ms: number): void {
+  if (!Number.isInteger(ms) || ms < 1000 || ms > 5000) {
+    throw new Error('Deepgram utteranceEndMs must be an integer from 1000 to 5000');
+  }
+}
+
+/** Exported for deterministic configuration tests; credentials never enter the URL. */
+export function deepgramConnectionUrl(
+  options: Pick<DeepgramOptions, 'model' | 'endpointingMs' | 'utteranceEndMs' | 'url'>,
+): string {
+  const url = new URL(options.url ?? 'wss://api.deepgram.com/v1/listen');
+  const utteranceEndMs = options.utteranceEndMs ?? 1000;
+  validateUtteranceEnd(utteranceEndMs);
+  url.searchParams.set('model', options.model ?? 'nova-3');
+  url.searchParams.set('encoding', 'linear16');
+  url.searchParams.set('sample_rate', '16000');
+  url.searchParams.set('channels', '1');
+  url.searchParams.set('interim_results', 'true');
+  url.searchParams.set('endpointing', String(options.endpointingMs ?? 300));
+  url.searchParams.set('utterance_end_ms', String(utteranceEndMs));
+  url.searchParams.set('smart_format', 'true');
+  url.searchParams.set('punctuate', 'true');
+  url.searchParams.set('vad_events', 'true');
+  return url.toString();
 }
 
 /**
@@ -40,22 +71,14 @@ export class DeepgramStt {
 
   constructor(private readonly options: DeepgramOptions) {
     if (!options.apiKey) throw new Error('Deepgram API key is required');
+    validateUtteranceEnd(options.utteranceEndMs ?? 1000);
   }
 
   async connect(): Promise<void> {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) return;
-    const url = new URL(this.options.url ?? 'wss://api.deepgram.com/v1/listen');
-    url.searchParams.set('model', this.options.model ?? 'nova-3');
-    url.searchParams.set('encoding', 'linear16');
-    url.searchParams.set('sample_rate', '16000');
-    url.searchParams.set('channels', '1');
-    url.searchParams.set('interim_results', 'true');
-    url.searchParams.set('endpointing', String(this.options.endpointingMs ?? 300));
-    url.searchParams.set('smart_format', 'true');
-    url.searchParams.set('punctuate', 'true');
-    url.searchParams.set('vad_events', 'true');
+    const url = deepgramConnectionUrl(this.options);
     const factory = this.options.webSocketFactory ?? ((target, init) => new WebSocket(target, init));
-    const socket = factory(url.toString(), { headers: { Authorization: `Token ${this.options.apiKey}` } });
+    const socket = factory(url, { headers: { Authorization: `Token ${this.options.apiKey}` } });
     this.socket = socket;
 
     await new Promise<void>((resolve, reject) => {
@@ -81,16 +104,20 @@ export class DeepgramStt {
     socket.on('error', (error) => this.onError?.(error));
   }
 
-  send(pcm: ArrayBuffer | ArrayBufferView): boolean {
+  send(pcm: ArrayBuffer | ArrayBufferView): DeepgramSendResult {
     const socket = this.socket;
-    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-    const bytes = pcm instanceof ArrayBuffer ? pcm.byteLength : pcm.byteLength;
-    if (bytes > 64 * 1024 || socket.bufferedAmount > 1_000_000) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return 'closed';
+    const bytes = pcm.byteLength;
+    if (bytes > 64 * 1024) {
       this.droppedPackets += 1;
-      return false;
+      return 'packet-too-large';
+    }
+    if (socket.bufferedAmount > 1_000_000) {
+      this.droppedPackets += 1;
+      return 'backpressure';
     }
     socket.send(pcm instanceof ArrayBuffer ? pcm : new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
-    return true;
+    return 'sent';
   }
 
   finalize(): void {
@@ -118,6 +145,9 @@ export class DeepgramStt {
       return;
     }
     if (message.type === 'UtteranceEnd') {
+      // Deepgram uses -1 when the result was already finalized before the
+      // word-gap condition was met. It is a stale/duplicate notification.
+      if (message.last_word_end === -1) return;
       this.emitFinal();
       return;
     }
@@ -148,7 +178,10 @@ export class DeepgramStt {
       else this.emit();
     } else {
       this.interimText = transcript;
-      this.emit();
+      // speech_final is an utterance boundary independent of is_final. Never
+      // append this interim hypothesis; flush only earlier provider-final text.
+      if (message.speech_final) this.emitFinal();
+      else this.emit();
     }
   }
 
@@ -167,10 +200,18 @@ export class DeepgramStt {
     // UtteranceEnd is not permission to execute an interim hypothesis. Only
     // provider-final segments accumulated in committedText can cross this boundary.
     const text = this.committedText.trim();
+    const hadInterim = Boolean(this.interimText.trim());
     const hasSegmentIdentity = this.committedSegmentIdentity;
     this.committedText = '';
     this.interimText = '';
     this.committedSegmentIdentity = false;
+    if (hadInterim) {
+      // An unresolved hypothesis may be a correction to the accumulated prefix.
+      // Fail closed at the boundary rather than executing that older prefix.
+      // A later provider-final segment can start a fresh utterance normally.
+      this.onTranscript?.({ text: '', final: false });
+      return;
+    }
     if (!text) return;
     const now = Date.now();
     if (!hasSegmentIdentity && text === this.lastFinalText && now - this.lastFinalAt < 750) return;

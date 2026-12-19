@@ -80,6 +80,10 @@ export class SkyDiveEngine {
   private eventId = 0;
   private done: Promise<void> | null = null;
   private completedClickRevision = -1;
+  /** Untexted wait is the provider's non-command/no-op response for this revision. */
+  private completedNoOpRevision = -1;
+  /** A stale/execution fence consumes this final intent until a new transcript revision. */
+  private fencedIntentRevision = -1;
   /** Local routing is scoped to one intent and one semantic frame, not one global revision. */
   private readonly localAttempts = new Map<string, 'pending' | 'succeeded' | 'failed' | 'duplicate'>();
   private readonly localAttemptKeys = new WeakMap<Command, string>();
@@ -287,7 +291,7 @@ export class SkyDiveEngine {
 
         if (intentInvalid || uiInvalid) {
           const suppressUiRestart = !intentInvalid && uiInvalid && !this.allowPostActionUiInference &&
-            this.completedClickRevision === current.intentRevision &&
+            (this.completedClickRevision === current.intentRevision || this.completedNoOpRevision === current.intentRevision) &&
             latestIntent?.revision === current.intentRevision;
           restart = !suppressUiRestart;
           if (suppressUiRestart) this.stats.inferencesSuppressed += 1;
@@ -327,6 +331,11 @@ export class SkyDiveEngine {
         continue;
       }
 
+      if (this.shouldSuppressFencedIntent(intent)) {
+        restart = false;
+        handledChange = this.changes.version;
+        continue;
+      }
       if (this.tryLocalCommand(frame, intent)) {
         restart = false;
         handledChange = this.changes.version;
@@ -358,6 +367,11 @@ export class SkyDiveEngine {
       // during that await must never be mistaken for a UI-only change.
       const delayedUiOnlyChange = !restart && this.lastFrameChangeVersion > changeBaseline &&
         this.lastIntentChangeVersion <= changeBaseline;
+      if (this.shouldSuppressFencedIntent(intent)) {
+        restart = false;
+        handledChange = this.changes.version;
+        continue;
+      }
       if (this.tryLocalCommand(frame, intent)) {
         restart = false;
         handledChange = this.changes.version;
@@ -405,12 +419,40 @@ export class SkyDiveEngine {
     }
   }
 
+  private shouldSuppressFencedIntent(intent: IntentState): boolean {
+    if (this.fencedIntentRevision !== intent.revision) return false;
+    this.stats.inferencesSuppressed += 1;
+    this.emit(
+      'infer',
+      `post-fence inference suppressed · intent #${intent.revision}; new final intent required`,
+      'muted',
+    );
+    return true;
+  }
+
+  private suppressFencedIntent(command: Command): void {
+    const current = this.intentSlot.value;
+    // An old command rejected after a newer transcript must not fence the new epoch.
+    if (!current?.final || current.revision !== command.intentRevision) return;
+    this.fencedIntentRevision = command.intentRevision;
+    const active = this.active;
+    if (active?.intentRevision === command.intentRevision && !active.controller.signal.aborted) {
+      this.stats.inferencesCancelled += 1;
+      this.emit(
+        'infer',
+        `cancelled · execution fence requires a new final intent for #${command.intentRevision}`,
+        'warning',
+      );
+      active.controller.abort();
+    }
+  }
+
   private shouldSuppressPostActionUi(frame: ScreenFrame, intent: IntentState, uiOnlyChange: boolean): boolean {
     // A failed local attempt explicitly asks for provider fallback, even when
     // the same intent previously completed a different local step.
     if (this.localAttempts.get(this.localAttemptKey(frame, intent)) === 'failed') return false;
     return !this.allowPostActionUiInference && uiOnlyChange &&
-      this.completedClickRevision === intent.revision;
+      (this.completedClickRevision === intent.revision || this.completedNoOpRevision === intent.revision);
   }
 
   private localAttemptKey(frame: ScreenFrame, intent: IntentState): string {
@@ -603,6 +645,11 @@ export class SkyDiveEngine {
           continue;
         }
         this.recordCompletedClick(command);
+        if (command.type === 'wait' && (command.text ?? '').trim().length === 0) {
+          // Untexted wait is the strict prompt's non-command response. Timed
+          // waits retain the existing UI-driven multi-step replanning behavior.
+          this.completedNoOpRevision = command.intentRevision;
+        }
         this.finishLocalAttempt(command, 'succeeded');
         this.stats.commandsExecuted += 1;
         if (command.frameSensitive !== false) {
@@ -618,14 +665,15 @@ export class SkyDiveEngine {
           this.emit('action', `${command.label} · complete`, 'success');
         }
       } catch (error) {
-        this.finishLocalAttempt(command, 'failed', true);
         if (error instanceof Error && error.name === 'StaleCommandError') {
           this.stats.commandsStale += 1;
+          this.suppressFencedIntent(command);
           this.emit('drop', `execution fence · ${error.message}`, 'warning');
         } else {
           this.stats.executionErrors += 1;
           this.emit('drop', `execution failed · ${errorMessage(error)}`, 'warning');
         }
+        this.finishLocalAttempt(command, 'failed', true);
       }
     }
   }

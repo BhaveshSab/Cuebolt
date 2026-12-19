@@ -20,6 +20,9 @@ export interface ApprovalRequest {
   target?: string;
 }
 
+export type FrameDropReason = 'encoder-busy' | 'capture-unavailable' | 'channel-not-open' | 'channel-backpressure' | 'capture-error';
+export type BrowserAudioDropReason = 'channel-unavailable' | 'channel-backpressure' | 'channel-send-error';
+
 export interface RealSnapshot {
   status: 'idle' | 'connecting' | 'connected' | 'capturing' | 'error';
   detail: string;
@@ -38,8 +41,12 @@ export interface RealSnapshot {
     framesCaptured: number;
     framesEncoded: number;
     framesDropped: number;
+    framesDroppedByReason: Record<FrameDropReason, number>;
+    /** Last 256 successful draw/encode/readback/packet-build durations. */
+    frameEncodeMs: number[];
     audioPackets: number;
     audioDropped: number;
+    audioDroppedByReason: Record<BrowserAudioDropReason, number>;
   };
   clockOffsetMs: number;
   roundTripMs: number;
@@ -68,7 +75,22 @@ const initialSnapshot = (): RealSnapshot => ({
   events: [],
   approvals: [],
   metrics: null,
-  capture: { framesCaptured: 0, framesEncoded: 0, framesDropped: 0, audioPackets: 0, audioDropped: 0 },
+  capture: {
+    framesCaptured: 0,
+    framesEncoded: 0,
+    framesDropped: 0,
+    framesDroppedByReason: {
+      'encoder-busy': 0,
+      'capture-unavailable': 0,
+      'channel-not-open': 0,
+      'channel-backpressure': 0,
+      'capture-error': 0,
+    },
+    frameEncodeMs: [],
+    audioPackets: 0,
+    audioDropped: 0,
+    audioDroppedByReason: { 'channel-unavailable': 0, 'channel-backpressure': 0, 'channel-send-error': 0 },
+  },
   clockOffsetMs: 0,
   roundTripMs: 0,
 });
@@ -110,7 +132,12 @@ export class RealAgentClient {
       ...this.snapshot,
       events: [...this.snapshot.events],
       approvals: [...this.snapshot.approvals],
-      capture: { ...this.snapshot.capture },
+      capture: {
+        ...this.snapshot.capture,
+        framesDroppedByReason: { ...this.snapshot.capture.framesDroppedByReason },
+        frameEncodeMs: [...this.snapshot.capture.frameEncodeMs],
+        audioDroppedByReason: { ...this.snapshot.capture.audioDroppedByReason },
+      },
     };
   }
 
@@ -395,13 +422,22 @@ export class RealAgentClient {
     const video = this.video;
     const canvas = this.canvas;
     const channel = this.frameChannel;
-    if (!video || !canvas || !channel || channel.readyState !== 'open' || this.encodingFrame) {
-      if (this.encodingFrame) this.snapshot.capture.framesDropped += 1;
+    if (this.encodingFrame) {
+      this.recordFrameDrop('encoder-busy');
+      return;
+    }
+    if (!video || !canvas || !channel) {
+      this.recordFrameDrop('capture-unavailable');
+      return;
+    }
+    if (channel.readyState !== 'open') {
+      this.recordFrameDrop('channel-not-open');
       return;
     }
     this.encodingFrame = true;
     this.snapshot.capture.framesCaptured += 1;
     const capturedAt = Date.now() + this.snapshot.clockOffsetMs;
+    const encodeStarted = performance.now();
     try {
       const context = canvas.getContext('2d', { alpha: false });
       if (!context) throw new Error('Canvas 2D is unavailable');
@@ -416,14 +452,17 @@ export class RealAgentClient {
         quality: 0.72,
         jpeg,
       });
-      if (channel.readyState === 'open' && channel.bufferedAmount < 2 * 1024 * 1024) {
+      this.recordFrameEncode(performance.now() - encodeStarted);
+      if (channel.readyState !== 'open') {
+        this.recordFrameDrop('channel-not-open');
+      } else if (channel.bufferedAmount >= 2 * 1024 * 1024) {
+        this.recordFrameDrop('channel-backpressure');
+      } else {
         channel.send(packet);
         this.snapshot.capture.framesEncoded += 1;
-      } else {
-        this.snapshot.capture.framesDropped += 1;
       }
     } catch (error) {
-      this.snapshot.capture.framesDropped += 1;
+      this.recordFrameDrop('capture-error');
       this.addEvent('capture', errorMessage(error), 'warning');
     } finally {
       this.encodingFrame = false;
@@ -435,15 +474,38 @@ export class RealAgentClient {
     }
   }
 
+  private recordFrameDrop(reason: FrameDropReason): void {
+    this.snapshot.capture.framesDropped += 1;
+    this.snapshot.capture.framesDroppedByReason[reason] += 1;
+  }
+
+  private recordFrameEncode(durationMs: number): void {
+    const samples = this.snapshot.capture.frameEncodeMs;
+    samples.push(durationMs);
+    if (samples.length > 256) samples.shift();
+  }
+
   private sendAudio(data: ArrayBuffer): void {
     const channel = this.audioChannel;
-    if (!channel || channel.readyState !== 'open') return;
-    if (channel.bufferedAmount > 512 * 1024) {
-      this.snapshot.capture.audioDropped += 1;
+    if (!channel || channel.readyState !== 'open') {
+      this.recordAudioDrop('channel-unavailable');
       return;
     }
-    channel.send(data);
-    this.snapshot.capture.audioPackets += 1;
+    if (channel.bufferedAmount > 512 * 1024) {
+      this.recordAudioDrop('channel-backpressure');
+      return;
+    }
+    try {
+      channel.send(data);
+      this.snapshot.capture.audioPackets += 1;
+    } catch {
+      this.recordAudioDrop('channel-send-error');
+    }
+  }
+
+  private recordAudioDrop(reason: BrowserAudioDropReason): void {
+    this.snapshot.capture.audioDropped += 1;
+    this.snapshot.capture.audioDroppedByReason[reason] += 1;
   }
 
   private syncClock(): void {

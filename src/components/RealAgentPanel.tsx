@@ -138,11 +138,12 @@ export function RealAgentPanel() {
         screen: { width: window.screen.width, height: window.screen.height },
       },
       snapshot: { ...raw, metrics },
-      retention: 'Last 80 browser events, last 256 frame-transport samples, last 256 action timings, last 128 engine latency samples',
+      retention: 'Last 80 browser events, last 256 frame-transport samples, last 256 frame-encode samples, last 256 action timings, last 128 engine latency samples',
       latencyDefinitions: {
         finalIntentToActionMs: 'Host receipt of final intent to executor acknowledgement; filter ok=true and type=click for successful native clicks',
         latestStimulusToActionMs: 'Newer of frame/intent timestamp to executor acknowledgement',
-        frameTransportMs: 'Corrected capture timestamp to host packet receipt; not end-to-end latency',
+        frameTransportMs: 'Corrected browser capture timestamp to host packet receipt; includes browser draw/async JPEG encode/readback/packet build plus send/host scheduling, not pure network or end-to-end latency',
+        frameEncodeMs: 'Browser drawImage through async JPEG blob readback and frame-packet construction; excludes WebRTC send and host receipt',
       },
       warning: 'Diagnostics can contain transcripts and UI text. JPEG bytes, ICE/TURN credentials, and pairing/API keys are omitted. Store the file securely. This export alone does not prove sequential-baseline or acceptance compliance.',
     };
@@ -171,6 +172,7 @@ export function RealAgentPanel() {
   }));
   const unclassifiedClicks = successfulClicks.filter((timing) => !['fast-path', 'text', 'uia-text', 'vision'].includes(timing.route ?? '')).length;
   const frameTransportP95 = percentile((snapshot.metrics?.frameTransportMs ?? []) as number[], 95);
+  const frameEncodeP95 = percentile(snapshot.capture.frameEncodeMs, 95);
   const targetTitle = snapshot.metrics?.engine?.frame?.scene?.title as string | undefined;
   const formatMs = (value: number | null) => value === null ? '—' : `${value.toFixed(1)} ms`;
 
@@ -211,16 +213,17 @@ export function RealAgentPanel() {
           <div className="real-capture-metrics">
             <div><span>CAPTURED</span><strong>{snapshot.capture.framesCaptured}</strong></div>
             <div><span>ENCODED</span><strong>{snapshot.capture.framesEncoded}</strong></div>
-            <div><span>DROPPED</span><strong className={snapshot.capture.framesDropped ? 'warning-text' : ''}>{snapshot.capture.framesDropped}</strong></div>
+            <div title={JSON.stringify(snapshot.capture.framesDroppedByReason)}><span>DROPPED</span><strong className={snapshot.capture.framesDropped ? 'warning-text' : ''}>{snapshot.capture.framesDropped}</strong></div>
             <div><span>AUDIO PKTS</span><strong>{snapshot.capture.audioPackets}</strong></div>
-            <div><span>AUDIO DROPPED</span><strong className={snapshot.capture.audioDropped ? 'warning-text' : ''}>{snapshot.capture.audioDropped}</strong></div>
+            <div title={JSON.stringify(snapshot.capture.audioDroppedByReason)}><span>AUDIO DROPPED</span><strong className={snapshot.capture.audioDropped ? 'warning-text' : ''}>{snapshot.capture.audioDropped}</strong></div>
           </div>
           <div className="real-clock-row">
             <span>Clock offset <b>{snapshot.clockOffsetMs.toFixed(1)} ms</b></span>
             <span>Signal RTT <b>{snapshot.roundTripMs.toFixed(1)} ms</b></span>
             <span>Host frames <b>{snapshot.metrics?.framesReceived ?? 0}</b></span>
-            <span>Host audio rx/drop <b>{snapshot.metrics?.audioPacketsReceived ?? 0} / {snapshot.metrics?.audioPacketsDropped ?? 0}</b></span>
-            <span>Frame transport p95 <b>{formatMs(frameTransportP95)}</b></span>
+            <span title={JSON.stringify(snapshot.metrics?.audioPacketsDroppedByReason ?? {})}>Host audio rx/drop <b>{snapshot.metrics?.audioPacketsReceived ?? 0} / {snapshot.metrics?.audioPacketsDropped ?? 0}</b></span>
+            <span title="Capture timestamp to host receipt; includes browser encode/readback and scheduling">Frame transport p95 <b>{formatMs(frameTransportP95)}</b></span>
+            <span title="Draw through JPEG readback and packet construction; excludes WebRTC send">Frame encode p95 <b>{formatMs(frameEncodeP95)}</b></span>
             <span>Native <b>{snapshot.native}</b></span>
             <span className="real-target-row">Target <b title={targetTitle}>{targetTitle ?? 'waiting for target snapshot'}</b></span>
           </div>

@@ -28,10 +28,32 @@ export interface ActionTiming {
   detail: string;
 }
 
+type AudioDropReason =
+  | 'not-running'
+  | 'native-unavailable'
+  | 'native-incomplete'
+  | 'stt-unavailable'
+  | 'stt-closed'
+  | 'stt-packet-too-large'
+  | 'stt-backpressure';
+
+type AudioDropCounts = Record<AudioDropReason, number>;
+
+const freshAudioDropCounts = (): AudioDropCounts => ({
+  'not-running': 0,
+  'native-unavailable': 0,
+  'native-incomplete': 0,
+  'stt-unavailable': 0,
+  'stt-closed': 0,
+  'stt-packet-too-large': 0,
+  'stt-backpressure': 0,
+});
+
 interface RuntimeMetrics {
   framesReceived: number;
   audioPacketsReceived: number;
   audioPacketsDropped: number;
+  audioPacketsDroppedByReason: AudioDropCounts;
   frameTransportMs: number[];
   actionTimings: ActionTiming[];
   usage: GeminiUsage;
@@ -169,6 +191,7 @@ export class AgentRuntime {
         apiKey: this.config.deepgram.apiKey,
         model: this.config.deepgram.model,
         endpointingMs: this.config.deepgram.endpointingMs,
+        utteranceEndMs: this.config.deepgram.utteranceEndMs,
       });
       this.stt.onTranscript = (update) => {
         if (generation !== this.lifecycleGeneration) return;
@@ -261,8 +284,9 @@ export class AgentRuntime {
     // Hold live frames until UI Automation can supply matching target semantics.
     // The latest packet remains stored and is released when a stable snapshot arrives.
     if (!this.config.dryRun && (!this.nativeSnapshot || this.nativeSnapshot.truncated)) return;
-    const jpegHash = createHash('sha256').update(packet.jpeg).digest('hex');
-    const semanticHash = this.nativeSnapshot?.semanticHash ?? (this.config.dryRun ? 'dry-run-static-ui' : jpegHash);
+    const semanticHash = this.nativeSnapshot?.semanticHash ?? (this.config.dryRun
+      ? 'dry-run-static-ui'
+      : createHash('sha256').update(packet.jpeg).digest('hex'));
     if (semanticHash !== this.lastSemanticHash) {
       this.lastSemanticHash = semanticHash;
       this.uiVersion += 1;
@@ -291,18 +315,36 @@ export class AgentRuntime {
   }
 
   pushAudio(data: ArrayBuffer | ArrayBufferView): void {
-    if (!this.running) return;
     this.metrics.audioPacketsReceived += 1;
+    if (!this.running) {
+      this.recordAudioDrop('not-running');
+      return;
+    }
     if (!this.config.dryRun && this.nativeState !== 'ready') {
       // Do not queue speech that was spoken before the target became ready.
-      this.metrics.audioPacketsDropped += 1;
+      this.recordAudioDrop(this.nativeState === 'incomplete-input-disabled'
+        ? 'native-incomplete'
+        : 'native-unavailable');
       return;
     }
     if (this.config.dryRun || !this.stt) {
-      this.metrics.audioPacketsDropped += 1;
+      this.recordAudioDrop('stt-unavailable');
       return;
     }
-    if (!this.stt.send(data)) this.metrics.audioPacketsDropped += 1;
+    const result = this.stt.send(data);
+    if (result !== 'sent') {
+      const reason: AudioDropReason = result === 'closed'
+        ? 'stt-closed'
+        : result === 'packet-too-large'
+          ? 'stt-packet-too-large'
+          : 'stt-backpressure';
+      this.recordAudioDrop(reason);
+    }
+  }
+
+  private recordAudioDrop(reason: AudioDropReason): void {
+    this.metrics.audioPacketsDropped += 1;
+    this.metrics.audioPacketsDroppedByReason[reason] += 1;
   }
 
   instruction(text: string): void {
@@ -323,8 +365,18 @@ export class AgentRuntime {
   }
 
   getMetrics(): RuntimeMetrics {
+    const engine = this.engine?.getSnapshot();
+    const metricsEngine = engine
+      ? { ...engine, frame: engine.frame ? { ...engine.frame } : null }
+      : undefined;
+    // Engine frames own JPEG bytes for inference. Metrics are JSON control
+    // messages, not an image transport: omit media before serialization so a
+    // Uint8Array never expands into a huge numeric-key object on the host or
+    // browser main thread. Diagnostics receive the same media-free snapshot.
+    if (metricsEngine?.frame) delete metricsEngine.frame.media;
     return {
       ...this.metrics,
+      audioPacketsDroppedByReason: { ...this.metrics.audioPacketsDroppedByReason },
       frameTransportMs: [...this.metrics.frameTransportMs],
       actionTimings: this.metrics.actionTimings.map((timing) => ({ ...timing })),
       providerRequests: this.metrics.providerRequests.map((request) => ({
@@ -333,7 +385,7 @@ export class AgentRuntime {
       })),
       routes: this.metrics.routes.map((route) => ({ ...route })),
       nativeState: this.nativeState,
-      engine: this.engine?.getSnapshot(),
+      engine: metricsEngine,
     };
   }
 
@@ -497,6 +549,7 @@ export class AgentRuntime {
       framesReceived: 0,
       audioPacketsReceived: 0,
       audioPacketsDropped: 0,
+      audioPacketsDroppedByReason: freshAudioDropCounts(),
       frameTransportMs: [],
       actionTimings: [],
       usage: {},

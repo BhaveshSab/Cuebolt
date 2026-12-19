@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { delay } from './async';
+import { abortableDelay, delay } from './async';
 import { SkyDiveEngine } from './SkyDiveEngine';
 import type { Command, Executor, ModelAdapter, ModelInput, ScreenFrame } from './types';
 
@@ -316,6 +316,177 @@ test('interim transcripts prewarm but never execute or open a provider stream', 
     assert.equal(providerCalls, 0);
     assert.equal(engine.getSnapshot().stats.commandsExecuted, 0);
     assert.equal(engine.getSnapshot().stats.inferencesStarted, 0);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('stray and filler wait outputs cause zero clicks and no UI-retry loop while indirect commands remain valid', async () => {
+  const starts: ModelInput[] = [];
+  const executed: Command[] = [];
+  const model: ModelAdapter = {
+    async *stream(input) {
+      starts.push(input);
+      if (input.intent.text === 'Press the first digit.') {
+        yield { type: 'command', command: { id: `indirect-${starts.length}`, type: 'click', target: 'alpha', label: 'Alpha', frameSensitive: true } };
+      } else {
+        yield { type: 'command', command: { id: `wait-${starts.length}`, type: 'wait', label: 'wait', frameSensitive: false } };
+      }
+      yield { type: 'done' };
+    },
+  };
+  const engine = new SkyDiveEngine({
+    model,
+    executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
+    minInferenceIntervalMs: 0,
+  });
+  try {
+    engine.start();
+    engine.pushFrame(frame(1));
+    const utterances = ['And that is', 'uh... filler', 'Press the first digit.'];
+    for (let index = 0; index < utterances.length; index += 1) {
+      engine.pushAudio({ text: utterances[index], final: true, utteranceId: `speech-${index}`, at: Date.now() });
+      await waitFor(() => starts.length === index + 1 && executed.length === index + 1 && engine.getSnapshot().activeInference === null);
+      engine.pushFrame(frame(index + 2));
+      await delay(40);
+      assert.equal(starts.length, index + 1, 'UI churn must not replay a completed no-op wait or click');
+      assert.equal(executed.length, index + 1);
+    }
+    assert.deepEqual(executed.map((command) => command.type), ['wait', 'wait', 'click']);
+    assert.equal(executed.filter((command) => command.type === 'click').length, 1);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('a timed wait retains UI-driven multi-step replanning', async () => {
+  const starts: ModelInput[] = [];
+  const executed: Command[] = [];
+  const model: ModelAdapter = {
+    async *stream(input) {
+      starts.push(input);
+      if (starts.length === 1) {
+        yield { type: 'command', command: { id: 'timed-wait', type: 'wait', text: '250', label: 'wait', frameSensitive: false } };
+      }
+      yield { type: 'done' };
+    },
+  };
+  const engine = new SkyDiveEngine({
+    model,
+    executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
+    minInferenceIntervalMs: 0,
+  });
+  try {
+    engine.start();
+    engine.pushFrame(frame(1));
+    engine.pushAudio({ text: 'Wait briefly then continue', final: true, utteranceId: 'timed-wait', at: Date.now() });
+    await waitFor(() => executed.length === 1 && engine.getSnapshot().activeInference === null);
+    engine.pushFrame(frame(2));
+    await waitFor(() => starts.length === 2);
+    assert.equal(executed[0].type, 'wait');
+    assert.equal(executed[0].text, '250');
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('a routine pre-execution stale drop does not fence later fresh-UI replanning', async () => {
+  const starts: ModelInput[] = [];
+  const clicks: string[] = [];
+  let releaseWait!: () => void;
+  let markWaiting!: () => void;
+  const waiting = new Promise<void>((resolve) => { markWaiting = resolve; });
+  const blocked = new Promise<void>((resolve) => { releaseWait = resolve; });
+  const model: ModelAdapter = {
+    async *stream(input) {
+      starts.push(input);
+      const target = `target-${input.frame.uiVersion}`;
+      if (starts.length === 1) {
+        yield { type: 'command', command: { id: 'queue-blocker', type: 'wait', text: 'hold', label: 'hold', frameSensitive: false } };
+        yield { type: 'command', command: { id: 'stale-before-execute', type: 'click', target, label: target, frameSensitive: true } };
+        await abortableDelay(1000, input.signal);
+      }
+      yield { type: 'command', command: { id: `fresh-${starts.length}`, type: 'click', target, label: target, frameSensitive: true } };
+      yield { type: 'done' };
+    },
+  };
+  const executor: Executor = {
+    execute: async (command) => {
+      if (command.id === 'queue-blocker') {
+        markWaiting();
+        await blocked;
+      } else if (command.type === 'click') {
+        clicks.push(command.target!);
+      }
+    },
+  };
+  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0, allowPostActionUiInference: true });
+  try {
+    engine.start();
+    engine.pushFrame(frame(1));
+    engine.pushAudio({ text: 'Continue through these steps', final: true, utteranceId: 'routine-stale', at: Date.now() });
+    await waiting;
+    await waitFor(() => engine.getSnapshot().stats.commandsStreamed === 2);
+
+    engine.pushFrame(frame(2));
+    await waitFor(() => starts.length === 2 && engine.getSnapshot().stats.commandsStreamed === 3);
+    releaseWait();
+    await waitFor(() => engine.getSnapshot().stats.commandsStale === 1 && clicks.length === 1);
+    assert.deepEqual(clicks, ['target-2']);
+
+    engine.pushFrame(frame(3));
+    await waitFor(() => starts.length === 3 && clicks.length === 2);
+    assert.deepEqual(clicks, ['target-2', 'target-3']);
+  } finally {
+    releaseWait();
+    await engine.stop();
+  }
+});
+
+test('an execution fence blocks same-intent UI recovery until a new final transcript revision', async () => {
+  const starts: ModelInput[] = [];
+  const executed: Command[] = [];
+  const model: ModelAdapter = {
+    async *stream(input) {
+      starts.push(input);
+      yield { type: 'command', command: { id: `fenced-${starts.length}`, type: 'click', target: 'alpha', label: 'Alpha', frameSensitive: true } };
+      if (starts.length === 1) await abortableDelay(1000, input.signal);
+      yield { type: 'done' };
+    },
+  };
+  let attempts = 0;
+  const executor: Executor = {
+    validate: () => true,
+    execute: async (command) => {
+      attempts += 1;
+      if (attempts === 1) {
+        const error = new Error('Native UI snapshot is incomplete; input is disabled');
+        error.name = 'StaleCommandError';
+        throw error;
+      }
+      executed.push(command);
+    },
+  };
+  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  try {
+    engine.start();
+    engine.pushFrame(frame(1));
+    engine.pushAudio({ text: 'And that is', final: true, utteranceId: 'fence-a', at: Date.now() });
+    await waitFor(() => engine.getSnapshot().stats.commandsStale === 1 && starts[0]?.signal.aborted === true);
+
+    engine.pushFrame(frame(2));
+    await delay(20);
+    engine.pushFrame(frame(3));
+    await delay(60);
+    assert.equal(starts.length, 1, 'UI v2/v3 must not replay the fenced final intent');
+    assert.equal(executed.length, 0);
+    assert.ok(engine.getSnapshot().stats.inferencesSuppressed >= 1);
+
+    engine.pushAudio({ text: 'Press Alpha now', final: true, utteranceId: 'fence-b', at: Date.now() });
+    await waitFor(() => executed.length === 1);
+    assert.equal(starts.length, 2, 'a new final transcript revision rearms inference');
+    assert.ok(starts[1].intent.revision > starts[0].intent.revision);
+    assert.equal(attempts, 2);
   } finally {
     await engine.stop();
   }

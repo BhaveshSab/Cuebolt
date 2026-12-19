@@ -2,6 +2,8 @@
 
 This document describes the current source and the checks that have actually run. Mocked provider/native tests and cross-compilation are not live Windows or provider validation.
 
+See [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the supplied Test 5 evidence, bounded counter analysis, corrections, and explicit residual manual gates.
+
 ## 1. Browser ↔ host transport
 
 `src/real/RealAgentClient.ts` connects to relative `/agent/config` and `/agent/ws` URLs. Vite proxies those paths to the trusted host; the host can also serve the production console directly.
@@ -28,6 +30,10 @@ This document describes the current source and the checks that have actually run
 
 Audio is not treated like disposable video during normal operation, but bounded overflow protection can still drop PCM and lose words. These drops are metrics, not a claim of lossless backpressure. A production jitter buffer/overlap policy remains work.
 
+Capture diagnostics retain per-reason frame drops (`encoder-busy`, `capture-unavailable`, `channel-not-open`, `channel-backpressure`, `capture-error`) and the last 256 `frameEncodeMs` samples. Encode time covers `drawImage` through asynchronous JPEG blob readback and packet construction, excluding WebRTC send/host receipt. `frameTransportMs` retains its original capture-timestamp-to-host-receipt definition and therefore includes encode/readback and scheduling; it is not pure network latency. Browser audio drops distinguish channel unavailable, backpressure, and send error. Host audio drops separately identify stopped-session, native gate, STT availability/closure/size, and Deepgram backpressure causes.
+
+Runtime metrics omit `ScreenFrame.media` before control-channel JSON serialization. JPEG bytes remain only in the binary frame channel and inference input, not metrics or diagnostic exports. This avoids expanding a `Uint8Array` into a large numeric-key JSON object on host/browser main threads. Export redaction remains defense in depth.
+
 ## 2. Host runtime
 
 `agent/AgentRuntime.ts` owns the real adapters and bridges them to `SkyDiveEngine`:
@@ -38,7 +44,7 @@ Audio is not treated like disposable video during normal operation, but bounded 
 - Gemini emits only schema-valid, complete JSON commands; deltas are never executable.
 - The executor receives complete commands independently of overall model-stream completion.
 - A conservative local router can dispatch a unique high-confidence direct label click through the same engine/native fences. Local attempts are scoped to intent + semantic frame: pending/successful/duplicate attempts suppress duplicate provider work for that frame, failed/dropped attempts wake one provider fallback, and a fresh semantic frame can make a new local decision.
-- Metrics include received/dropped packets, frame transport samples, provider request/route/token timing, local-route diagnostics, and engine counters. `streamCompletedAt` is set only after successful EOF and command parsing; aborts, malformed streams, and early consumer termination cancel the response body and leave it unset.
+- Metrics include received/dropped packets with per-reason audio/frame diagnostics, media-free engine state, frame transport/encode samples, provider request/route/token timing, local-route diagnostics, and engine counters. Native UIA supplies the live semantic hash, so the host does not unnecessarily rehash every JPEG. `streamCompletedAt` is set only after successful EOF and command parsing; aborts, malformed streams, and early consumer termination cancel the response body and leave it unset.
 
 **Synchronization limitation:** browser pixels and Windows UI Automation snapshots are separate producers. The host currently attaches the latest native snapshot (polled every 500 ms) to the latest browser packet; they are not an atomic, timestamp-matched pair. The final native hash fence prevents many stale clicks, but model pixels and accessibility context can still be from different instants. Timestamped/keyed native capture or a host-owned synchronized capture path is required before strong production claims.
 
@@ -92,25 +98,28 @@ The host independently rejects legacy `type`/`target` commands, unknown operatio
 
 The incremental parser handles arbitrary SSE/chunk boundaries and fragmented/pretty JSON objects. Non-Gemini-3 models retain the broader universal diagnostic schema, including coordinates and unsupported operation types, but parser acceptance is **not execution permission**. The live executor accepts only id-based `click`, `wait`, and `screenshot`; coordinate clicks, typing, keys/hotkeys, scroll, double-click, right-click, and shell actions fail closed. Model JSON cannot inject trusted route/request/origin metadata or opt spatial actions out of fencing.
 
-After an executor acknowledges a click, the engine records its target for that intent revision. A repeated target is dropped and counted as `commandsDuplicate`; different targets remain available for multi-step plans, failed clicks are not remembered, and a new final utterance identity rearms the target. Default live policy suppresses UI-only provider replanning after completion, while a fresh semantic frame can still make a local routing decision.
+Both system prompts explicitly require untexted `{"op":"wait"}` for conversational, incomplete, filler, stray/background, noisy, or non-command speech. Few listed targets never justify guessing a button. Clear indirect commands remain valid only when one listed target is unambiguously identified; exact prompted-ID mapping and every executor fence still apply. Mocked tests prove parser/engine behavior, not real-model compliance.
+
+After an executor acknowledges a click, the engine records its target for that intent revision. A repeated target is dropped and counted as `commandsDuplicate`; different targets remain available for multi-step plans. Routine pre-execution stale-UI drops and ordinary non-fence execution errors retain fresh-UI retry behavior. An executor-thrown `StaleCommandError` instead blocks **all automatic re-dispatch for that final intent revision**, including UI recovery, until a new final transcript revision arrives; there is no wall-clock expiry that re-arms the same utterance. A successful untexted wait marks a non-command/no-op revision and suppresses UI-only provider replanning, while timed waits with `text` retain UI-driven multi-step behavior. A new final utterance identity rearms inference. Default live policy otherwise suppresses UI-only provider replanning after completion, while a fresh semantic frame can still make a local routing decision.
 
 **Validation:** deterministic mocked request-body/SSE/media/parser/Vertex/config tests and virtual routing/repeat/multi-step/queue-drop regressions pass. Compact-ID regressions cover nonsequential native IDs, numeric versus string JSON, exact legacy fallback, separate executor/compact identities, duplicate mappings, invented ordinals, raw-identity substitution, and unsupported fields; the invented-ordinal regression failed before the strict mapper and passes afterward. Early consumer termination is tested to cancel the response body and omit `streamCompletedAt`; candidate caches require both UI version and semantic hash. No new live Gemini request was made in this continuation. LOW resolution, MINIMAL/LOW thinking, strict-schema provider acceptance, compact routing, Vertex, and Priority still require on-PC provider-acceptance, task-quality, wrong-click, token, and latency validation.
 
 ## 4. Deepgram adapter
 
-`agent/DeepgramStt.ts` connects to `wss://api.deepgram.com/v1/listen` with server-side token authorization, `linear16`, 16 kHz, mono, interim results, smart formatting, punctuation, VAD events, endpointing, and KeepAlive messages.
+`agent/DeepgramStt.ts` connects to `wss://api.deepgram.com/v1/listen` with server-side token authorization, `linear16`, 16 kHz, mono, interim results, smart formatting, punctuation, VAD events, endpointing, independent utterance-end detection, and KeepAlive messages. `DEEPGRAM_ENDPOINTING_MS` remains configurable with default **300 ms**. `DEEPGRAM_UTTERANCE_END_MS` defaults to **1,000 ms** and accepts Deepgram's documented **1,000–5,000 ms** range. The previous defect was handling `UtteranceEnd` without requesting `utterance_end_ms`, allowing provider-final segments without `speech_final` to remain buffered and later segments to stitch onto them.
 
 Utterance state is deliberately conservative:
 
 - Interim hypotheses update cumulative text with `final: false` and immediately invalidate older executable epochs.
 - Provider-final segments accumulate while the utterance remains non-executable.
-- `speech_final` or `UtteranceEnd` can emit only accumulated provider-final segments as final intent.
-- Interim-only speech followed by `UtteranceEnd` does not become executable.
+- `speech_final` (independently of `is_final`) or a valid `UtteranceEnd` can emit only accumulated provider-final segments as final intent. Interim text is never appended or promoted at that boundary. If an unresolved interim correction remains at either endpoint, pending state is cleared with an empty non-final update instead of executing an older finalized prefix; this fail-closed case can drop an utterance.
+- `UtteranceEnd` with `last_word_end: -1` is ignored as Deepgram's stale/already-finalized notification.
+- Interim-only speech followed by an endpoint is cleared with an empty non-final update; it never becomes executable and does not remain as a stale visible hypothesis.
 - Accepted final utterances reset state; duplicate endpoint notifications and prior-utterance text do not leak into the next command.
 - When result `start`/`channel_index` metadata is available, repeated final segment identities are rejected without appending twice. A repeated segment carrying a new `speech_final` flag can flush the existing accumulation once. Identical text at a new stream position remains a distinct intentional utterance; untimed messages retain the conservative legacy text/time fallback.
 - The runtime assigns a distinct final utterance ID to each accepted STT final callback. The engine suppresses repeated IDs across the session, so identical repeated commands can receive new intent epochs without readmitting duplicate notifications.
 
-**Validation:** mocked protocol tests cover interim edits, final segments, duplicate `UtteranceEnd`, utterance reset, interim-only endpointing, timed segment retries, repeated segment flags, and identical text at distinct stream positions. Audio quality, endpoint latency, real barge-in, and provider behavior remain unmeasured.
+No arbitrary client-side silence flush was added because it could execute a prefix during mid-sentence correction. Tests cover a final segment without `speech_final` followed by a valid endpoint, silence-separated utterances, correction/barge-in before the endpoint remaining one epoch, independent `speech_final`, unresolved corrections at both endpoint types producing no stale final, stale endpoints, and duplicate suppression. A correction after a provider-declared endpoint is a new epoch by design. Audio quality, endpoint latency, real barge-in, and provider behavior remain unmeasured. See [Deepgram end-of-speech detection](https://developers.deepgram.com/docs/understanding-end-of-speech-detection) and [Utterance End](https://developers.deepgram.com/docs/utterance-end).
 
 ## 5. Windows native executor
 
@@ -145,6 +154,8 @@ Focusing a same-machine browser to approve can change the foreground window and 
 - Physical input cannot be made transactional with these fences alone; a simultaneous user/application change remains possible after the final check.
 
 ## 7. Real latency and quality harness — still required
+
+The Test 5 correction checkpoint passed the production build, **27/27 engine**, **63/63 agent**, and **1/1 Node WebRTC** tests on Linux (**91/91 including WebRTC**). These are deterministic/mocked checks plus Node WebRTC, not physical Windows, Edge, live-provider, or task-quality proof.
 
 The existing paired benchmark uses scripted adapters only. A real acceptance run must keep the model/workload identical between concurrent and sequential paths and save raw per-trial data for:
 

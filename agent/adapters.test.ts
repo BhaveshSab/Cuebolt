@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES } from '../src/shared/realProtocol';
 import type { IntentState, ScreenFrame } from '../src/engine/types';
-import { DeepgramStt } from './DeepgramStt';
+import { DeepgramStt, deepgramConnectionUrl } from './DeepgramStt';
 import { CommandStreamParser, GeminiModelAdapter, isGemini3Model, isOfficialVertexHostname, parseCommand, readSse, type GeminiAdapterOptions } from './GeminiModelAdapter';
+import { RealAgentClient } from '../src/real/RealAgentClient';
 
 async function captureGeminiRequest(
   options: Partial<GeminiAdapterOptions> = {},
@@ -55,6 +56,75 @@ async function captureGeminiRequest(
   assert.ok(requestBody, 'fetch should receive a request body');
   return requestBody;
 }
+
+test('Gemini instructions require wait for stray speech but preserve clear indirect commands', async () => {
+  for (const model of ['gemini-3.5-flash-lite', 'legacy-model']) {
+    const body = await captureGeminiRequest({ model }, undefined, 'ui-automation', 'And that is');
+    const system = body.systemInstruction.parts[0].text as string;
+    for (const phrase of [
+      'conversational',
+      'incomplete',
+      'filler',
+      'stray or background speech',
+      'noise',
+      'few targets',
+      'Press the first digit.',
+      'unambiguously identifies one listed target',
+      '{"op":"wait"}',
+    ]) assert.ok(system.includes(phrase), `${model} prompt is missing ${phrase}`);
+    assert.match(body.contents[0].parts[0].text, /instruction="And that is"/);
+  }
+});
+
+test('strict wait parses as non-spatial output and rejects unsupported fields', () => {
+  const wait = parseCommand({ op: 'wait' }, 1, { strict: true });
+  assert.equal(wait.type, 'wait');
+  assert.equal(wait.target, undefined);
+  assert.equal(wait.frameSensitive, false);
+  assert.throws(() => parseCommand({ op: 'wait', id: 1 }, 2, { strict: true }), /Unsupported command field/);
+});
+
+test('a mocked valid indirect command retains exact prompted-ID mapping', async () => {
+  const elements: ScreenFrame['scene']['elements'] = [
+    { id: 'executor-first', uiaId: 'identity-first', compactId: 7, label: 'One', kind: 'button', controlType: 'Button', enabled: true, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } },
+    { id: 'executor-second', uiaId: 'identity-second', compactId: 9, label: 'Two', kind: 'button', controlType: 'Button', enabled: true, rect: { x: 0.4, y: 0.1, width: 0.2, height: 0.1 } },
+  ];
+  let requests = 0;
+  let body: any;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    requests += 1;
+    body = JSON.parse(String(init?.body));
+    const payload = { candidates: [{ content: { parts: [{ text: '{"op":"click","id":"7"}' }] } }] };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { status: 200 });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test',
+    model: 'gemini-3.5-flash-lite',
+    allowedTargets: ['identity-first', 'identity-second'],
+    fetchImpl,
+  });
+  const frame: ScreenFrame = {
+    frameId: 1,
+    capturedAt: 1,
+    uiVersion: 1,
+    semanticHash: 'hash',
+    scene: { name: 'generic', title: 'Generic', accessibility: 'ui-automation', accessibilityTruncated: false, elements },
+  };
+  const intent: IntentState = { text: 'Press the first digit.', final: true, revision: 1, updatedAt: 1 };
+  const events = [];
+  for await (const event of adapter.stream({ frame, intent, signal: new AbortController().signal })) events.push(event);
+  const commands = events.filter((event) => event.type === 'command');
+  assert.equal(requests, 1);
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].type, 'command');
+  if (commands[0].type === 'command') {
+    assert.equal(commands[0].command.type, 'click');
+    assert.equal(commands[0].command.target, 'executor-first');
+  }
+  assert.match(body.contents[0].parts[0].text, /Press the first digit\./);
+  assert.match(body.systemInstruction.parts[0].text, /clear indirect command/);
+  adapter.close();
+});
 
 test('frame packets round-trip binary JPEG and reject inconsistent lengths', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
@@ -935,8 +1005,148 @@ test('Deepgram keeps interim text non-executable and deduplicates utterance fina
   const beforeInterimOnlyEnd = updates.length;
   stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'unfinished hypothesis' }] } }));
   stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd' }));
-  assert.equal(updates.length, beforeInterimOnlyEnd + 1, 'UtteranceEnd adds no executable update for interim-only speech');
-  assert.equal(updates.at(-1)?.final, false);
+  assert.equal(updates.length, beforeInterimOnlyEnd + 2, 'interim speech and its non-executable clear are visible');
+  assert.deepEqual(updates.at(-1), { text: '', final: false }, 'UtteranceEnd clears but never executes an interim-only hypothesis');
   stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, channel: { alternatives: [{ transcript: 'Safe command' }] } }));
   assert.deepEqual(updates.at(-1), { text: 'Safe command', final: true }, 'discarded interim text must not leak into the next utterance');
+});
+
+test('Deepgram connection enables independent configurable utterance-end detection', () => {
+  const url = new URL(deepgramConnectionUrl({ model: 'nova-3', endpointingMs: 300, utteranceEndMs: 1000 }));
+  assert.equal(url.searchParams.get('interim_results'), 'true');
+  assert.equal(url.searchParams.get('endpointing'), '300');
+  assert.equal(url.searchParams.get('utterance_end_ms'), '1000');
+  assert.equal(url.searchParams.get('vad_events'), 'true');
+  assert.equal(url.searchParams.has('apiKey'), false);
+  assert.equal(new URL(deepgramConnectionUrl({ utteranceEndMs: 1500 })).searchParams.get('utterance_end_ms'), '1500');
+  assert.throws(() => deepgramConnectionUrl({ utteranceEndMs: 999 }), /1000 to 5000/);
+});
+
+test('Deepgram flushes a final segment that never sends speech_final exactly once', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const finals: string[] = [];
+  stt.onTranscript = (update) => { if (update.final) finals.push(update.text); };
+  stt.acceptMessage(JSON.stringify({
+    type: 'Results', is_final: true, speech_final: false, start: 4,
+    channel: { alternatives: [{ transcript: 'Click two.' }] },
+  }));
+  assert.deepEqual(finals, []);
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: -1 }));
+  assert.deepEqual(finals, [], 'stale endpoint notifications neither flush nor discard the final segment');
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 4.5 }));
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 4.5 }));
+  assert.deepEqual(finals, ['Click two.']);
+});
+
+test('Deepgram keeps silence-separated utterances in distinct final epochs', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const finals: string[] = [];
+  stt.onTranscript = (update) => { if (update.final) finals.push(update.text); };
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, start: 1, channel: { alternatives: [{ transcript: 'Click one.' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 1.4 }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, start: 5, channel: { alternatives: [{ transcript: 'Click two' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, start: 5, channel: { alternatives: [{ transcript: 'Click two.' }] } }));
+  assert.deepEqual(finals, ['Click one.', 'Click two.']);
+});
+
+test('Deepgram mid-sentence correction before an endpoint stays one final epoch', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const finals: string[] = [];
+  stt.onTranscript = (update) => { if (update.final) finals.push(update.text); };
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Click One...' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Click One... actually click' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, start: 1, channel: { alternatives: [{ transcript: 'Click One... actually click' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, channel: { alternatives: [{ transcript: 'Click One... actually click Two' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, start: 2, channel: { alternatives: [{ transcript: 'Two' }] } }));
+  assert.deepEqual(finals, [], 'interim barge-in and unendpointed final segments are not executable');
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 3.2 }));
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 3.2 }));
+  assert.deepEqual(finals, ['Click One... actually click Two']);
+});
+
+test('Deepgram never executes an older prefix when an endpoint arrives with an interim correction', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const updates: Array<{ text: string; final: boolean }> = [];
+  stt.onTranscript = (update) => updates.push(update);
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, start: 1, channel: { alternatives: [{ transcript: 'Click one' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, speech_final: true, start: 2, channel: { alternatives: [{ transcript: 'unfinished correction' }] } }));
+  assert.deepEqual(updates.at(-1), { text: '', final: false });
+  assert.equal(updates.some((update) => update.final), false, 'neither the old prefix nor the interim correction executes');
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: true, start: 3, channel: { alternatives: [{ transcript: 'Click two' }] } }));
+  assert.deepEqual(updates.filter((update) => update.final).map((update) => update.text), ['Click two']);
+
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: true, speech_final: false, start: 4, channel: { alternatives: [{ transcript: 'Click three' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'Results', is_final: false, start: 5, channel: { alternatives: [{ transcript: 'Click three... actually click four' }] } }));
+  stt.acceptMessage(JSON.stringify({ type: 'UtteranceEnd', last_word_end: 5.5 }));
+  assert.deepEqual(updates.filter((update) => update.final).map((update) => update.text), ['Click two'], 'UtteranceEnd is equally fail-closed with an unresolved correction');
+});
+
+test('Deepgram send results distinguish closed, oversized, and backpressured audio', () => {
+  const stt = new DeepgramStt({ apiKey: 'test' });
+  const internal = stt as any;
+  assert.equal(stt.send(new ArrayBuffer(2)), 'closed');
+  internal.socket = { readyState: 1, bufferedAmount: 1_000_001, send: () => undefined };
+  assert.equal(stt.send(new ArrayBuffer(2)), 'backpressure');
+  internal.socket.bufferedAmount = 0;
+  assert.equal(stt.send(new ArrayBuffer(64 * 1024 + 1)), 'packet-too-large');
+  assert.equal(stt.send(new ArrayBuffer(2)), 'sent');
+  assert.equal(stt.droppedPackets, 2);
+});
+
+test('browser capture diagnostics separate encoder-busy, backpressure, channel, and encode failures', async () => {
+  const client = new RealAgentClient();
+  const internal = client as any;
+  const sent: unknown[] = [];
+  const channel = { readyState: 'open', bufferedAmount: 0, send: (packet: unknown) => sent.push(packet) };
+  internal.video = {};
+  internal.canvas = {
+    width: 2,
+    height: 1,
+    getContext: () => ({ drawImage: () => undefined }),
+    toBlob: (callback: (blob: Blob | null) => void) => callback(new Blob([new Uint8Array([1, 2, 3])])),
+  };
+  internal.frameChannel = channel;
+
+  internal.encodingFrame = true;
+  await internal.captureFrame();
+  internal.encodingFrame = false;
+  await internal.captureFrame();
+  channel.bufferedAmount = 2 * 1024 * 1024;
+  await internal.captureFrame();
+  channel.readyState = 'closed';
+  await internal.captureFrame();
+  channel.readyState = 'open';
+  channel.bufferedAmount = 0;
+  internal.canvas.toBlob = (callback: (blob: Blob | null) => void) => callback(null);
+  await internal.captureFrame();
+
+  const capture = client.getSnapshot().capture;
+  assert.equal(capture.framesCaptured, 3);
+  assert.equal(capture.framesEncoded, 1);
+  assert.equal(capture.framesDropped, 4);
+  assert.equal(capture.framesDroppedByReason['encoder-busy'], 1);
+  assert.equal(capture.framesDroppedByReason['channel-backpressure'], 1);
+  assert.equal(capture.framesDroppedByReason['channel-not-open'], 1);
+  assert.equal(capture.framesDroppedByReason['capture-error'], 1);
+  assert.equal(capture.frameEncodeMs.length, 2);
+  assert.equal(sent.length, 1);
+});
+
+test('browser audio diagnostics count previously silent send failures by reason', () => {
+  const client = new RealAgentClient();
+  const internal = client as any;
+  internal.sendAudio(new ArrayBuffer(2));
+  const channel = { readyState: 'open', bufferedAmount: 512 * 1024 + 1, send: () => undefined };
+  internal.audioChannel = channel;
+  internal.sendAudio(new ArrayBuffer(2));
+  channel.bufferedAmount = 0;
+  internal.sendAudio(new ArrayBuffer(2));
+  channel.send = () => { throw new Error('synthetic send failure'); };
+  internal.sendAudio(new ArrayBuffer(2));
+  const capture = client.getSnapshot().capture;
+  assert.equal(capture.audioPackets, 1);
+  assert.equal(capture.audioDropped, 3);
+  assert.equal(capture.audioDroppedByReason['channel-unavailable'], 1);
+  assert.equal(capture.audioDroppedByReason['channel-backpressure'], 1);
+  assert.equal(capture.audioDroppedByReason['channel-send-error'], 1);
 });

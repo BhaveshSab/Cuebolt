@@ -101,6 +101,7 @@ export interface AgentConfig {
     apiKey: string;
     model: string;
     endpointingMs: number;
+    utteranceEndMs: number;
   };
   windowsAgentPath: string;
   allowedTargets: string[];
@@ -168,6 +169,7 @@ export function loadConfig(): AgentConfig {
       apiKey: process.env.DEEPGRAM_API_KEY ?? '',
       model: process.env.DEEPGRAM_MODEL ?? 'nova-3',
       endpointingMs: number(process.env.DEEPGRAM_ENDPOINTING_MS, 300),
+      utteranceEndMs: boundedInteger(process.env.DEEPGRAM_UTTERANCE_END_MS, 1000, 1000, 5000, 'DEEPGRAM_UTTERANCE_END_MS'),
     },
     windowsAgentPath: process.env.WINDOWS_AGENT_PATH ?? '',
     allowedTargets,

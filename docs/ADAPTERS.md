@@ -50,7 +50,7 @@ POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 x-goog-api-key: <server-side key>
 ```
 
-The request contains a stable system prompt, JSON instruction/target context, and base64 `inlineData` JPEG. Only enabled, positive-area `button`/`toggle` elements are serialized, with exact `id`, `label`, and `kind`. Disabled controls, inputs, generic/empty layout panes, unknown kinds, zero-area elements, and normalized bounds are omitted. UI Automation remains authoritative for target resolution and coordinates. The adapter supports an existing `cachedContent` resource; it does not create or refresh caches. Fetch receives the engine `AbortSignal`, so superseded inference cancels the HTTP request.
+The request contains a stable system prompt, JSON instruction/target context, and base64 `inlineData` JPEG. For every app, live targets are exact `id`/`label`/`kind` entries intersected with `AGENT_ALLOWED_TARGETS`—the same allowlist enforced by the executor—and filtered for enabled state and positive bounds. This intentionally preserves allowlisted controls that UIA reports as generic `card`; disabled controls, unallowlisted layout panes, zero-area elements, and normalized bounds are omitted. Adapter-only scenes without a live allowlist retain the `button`/`toggle` capability filter. UI Automation remains authoritative for target resolution and coordinates. The adapter supports an existing `cachedContent` resource; it does not create or refresh caches. Fetch receives the engine `AbortSignal`, so superseded inference cancels the HTTP request.
 
 Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking defaults are exact-model gated rather than blindly applying `MINIMAL` to every 3.x model:
 

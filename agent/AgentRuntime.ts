@@ -111,6 +111,7 @@ export class AgentRuntime {
         thinkingBudget: this.config.gemini.thinkingBudget,
         thinkingLevel: this.config.gemini.thinkingLevel,
         mediaResolution: this.config.gemini.mediaResolution,
+        allowedTargets: this.config.allowedTargets,
         onUsage: (usage) => {
           if (generation === this.lifecycleGeneration) this.metrics.usage = usage;
         },

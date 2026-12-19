@@ -5,7 +5,10 @@ import type { IntentState, ScreenFrame } from '../src/engine/types';
 import { DeepgramStt } from './DeepgramStt';
 import { CommandStreamParser, GeminiModelAdapter, isGemini3Model, parseCommand, readSse, type GeminiAdapterOptions } from './GeminiModelAdapter';
 
-async function captureGeminiRequest(options: Partial<GeminiAdapterOptions> = {}): Promise<any> {
+async function captureGeminiRequest(
+  options: Partial<GeminiAdapterOptions> = {},
+  sceneElements?: ScreenFrame['scene']['elements'],
+): Promise<any> {
   let requestBody: any;
   const fetchImpl: typeof fetch = async (_url, init) => {
     requestBody = JSON.parse(String(init?.body));
@@ -25,7 +28,7 @@ async function captureGeminiRequest(options: Partial<GeminiAdapterOptions> = {})
     scene: {
       name: 'test',
       title: 'Test',
-      elements: [
+      elements: sceneElements ?? [
         { id: 'deploy-button', label: 'Deploy', kind: 'button', enabled: true, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } },
         { id: 'alerts-toggle', label: 'Alerts', kind: 'toggle', enabled: true, rect: { x: 0.1, y: 0.3, width: 0.2, height: 0.1 } },
         { id: 'memory-key', label: 'Memory key', kind: 'button', enabled: false, rect: { x: 0.1, y: 0.5, width: 0.2, height: 0.1 } },
@@ -183,7 +186,7 @@ test('Gemini overrides never combine thinkingLevel with thinkingBudget', async (
   );
 });
 
-test('Gemini prompt sends only enabled actionable targets and no pixel bounds', async () => {
+test('Gemini prompt filters by capability and the live executor allowlist', async () => {
   const body = await captureGeminiRequest();
   const promptText = body.contents[0].parts[0].text as string;
   const prompt = JSON.parse(promptText);
@@ -197,6 +200,29 @@ test('Gemini prompt sends only enabled actionable targets and no pixel bounds', 
   assert.equal(promptText.includes('layout-pane'), false);
   assert.equal(promptText.includes('unknown-kind'), false);
   assert.equal(promptText.includes('empty-button'), false);
+
+  // Regression: some UIA providers map every control to card. Kind-only
+  // filtering then removes every target; the generic live allowlist must not.
+  const genericCardElements: ScreenFrame['scene']['elements'] = [
+    { id: 'primary-action', label: 'Primary action', kind: 'card', enabled: true, rect: { x: 0.2, y: 0.6, width: 0.07, height: 0.06 } },
+    { id: 'disabled-action', label: 'Disabled action', kind: 'card', enabled: false, rect: { x: 0.2, y: 0.3, width: 0.07, height: 0.04 } },
+    { id: 'secondary-action', label: 'Secondary action', kind: 'card', enabled: true, rect: { x: 0.3, y: 0.3, width: 0.07, height: 0.04 } },
+    { id: 'zero-area-action', label: 'Zero area', kind: 'card', enabled: true, rect: { x: 0.3, y: 0.7, width: 0, height: 0.06 } },
+    { id: 'layout-pane', label: 'Layout pane', kind: 'card', enabled: true, rect: { x: 0.2, y: 0.5, width: 0.2, height: 0.3 } },
+    { id: 'name:', label: '', kind: 'card', enabled: true, rect: { x: 0.2, y: 0.2, width: 0.3, height: 0.5 } },
+  ];
+  const generic = await captureGeminiRequest(
+    { allowedTargets: ['primary-action', 'disabled-action', 'secondary-action', 'zero-area-action'] },
+    genericCardElements,
+  );
+  const genericPrompt = JSON.parse(generic.contents[0].parts[0].text);
+  assert.deepEqual(genericPrompt.targets, [
+    { id: 'primary-action', label: 'Primary action', kind: 'card' },
+    { id: 'secondary-action', label: 'Secondary action', kind: 'card' },
+  ]);
+
+  const none = await captureGeminiRequest({ allowedTargets: [] });
+  assert.deepEqual(JSON.parse(none.contents[0].parts[0].text).targets, [], 'an empty live allowlist must fail closed');
 });
 
 test('Deepgram keeps interim text non-executable and deduplicates utterance finals', () => {

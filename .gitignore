@@ -22,3 +22,4 @@ benchmarks/outcomes.csv
 benchmarks/smoke-artifacts/
 benchmarks/*.png
 /skydive-source.zip
+/uploads/

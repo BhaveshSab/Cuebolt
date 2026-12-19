@@ -272,6 +272,7 @@ AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
 AGENT_REQUIRE_APPROVAL=true
 ```
 
+- `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the Gemini prompt and native executor. Include the exact UI Automation ID of each control you intend to allow in any app. A control reported as generic `card` remains prompt-eligible only when explicitly allowlisted; disabled and unallowlisted panes remain excluded.
 - For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
 - LOW media and MINIMAL/LOW thinking are latency/quality trade-offs, not guaranteed improvements. If target selection or task success regresses, raise `GEMINI_MEDIA_RESOLUTION` and/or `GEMINI_THINKING_LEVEL` and rerun the same workload.
 - Use `win-arm64` in the helper path on ARM64.

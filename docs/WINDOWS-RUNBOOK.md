@@ -6,7 +6,7 @@ Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce ev
 
 **Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at `https://github.com/BhaveshSab/Skydive.git`. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
 
-**Current latency-routing working tree:** these Gemini media-routing, diagnostics, and test changes are intentionally **uncommitted** on top of `aa94827c148ce25f8d671f991d960f45f8a2a418`; the published refactor does not contain them. Their Linux sandbox result is **70/70 across the two requested test commands** (23 engine + 47 agent), plus a passing frontend/TypeScript build. WebRTC was not rerun for this change. These are not Windows, physical-device, live-provider, or <1,000 ms acceptance results.
+**Published latency-routing revision:** these Gemini media-routing, diagnostics, and test changes are now published on `main` after refactor `aa94827c148ce25f8d671f991d960f45f8a2a418`. Record the actual `git rev-parse HEAD` with your evidence because later documentation or code commits may exist. Their Linux sandbox result is **70/70 across the two requested test commands** (23 engine + 47 agent), plus a passing frontend/TypeScript build. WebRTC was not rerun for this change. These are not Windows, physical-device, live-provider, or <1,000 ms acceptance results.
 
 ## 0. Safety and test setup
 
@@ -64,7 +64,7 @@ npm ci
 
 Record the checked-out commit with every result; a newer checkout is acceptable only if you rerun every applicable check against that exact HEAD. If you already have a checkout, inspect `git status --short` and `git remote -v` first and do not overwrite local work with a clean/reset command. Do not copy another machine’s `.env`, provider keys, `node_modules`, caches, or published binaries.
 
-To test the **current uncommitted latency-routing work**, also transfer and apply the exact reviewed `git diff` after recording the base HEAD, then save the diff hash and `git status --short` with the evidence. A clean clone at `aa94827…` alone contains only the older published-refactor counts below, not the new routing changes or tests.
+To test the **published latency-routing work**, use a current `main` checkout newer than `aa94827…` and record the actual HEAD and `git status --short` with the evidence. A clean clone at `aa94827…` alone contains only the older published-refactor counts below, not the new routing changes or tests. Do not apply an old working-tree diff on top of the published revision.
 
 ## 3. Run automated checks
 
@@ -79,7 +79,7 @@ npm run agent:test:webrtc
 Expected counts depend on the exact revision; record actual output rather than assuming either row:
 
 - **Published refactor `aa94827…`:** build succeeds; **22 engine passed**; agent **41 total / 34 passed + 7 skipped** on Windows; local Node WebRTC **1 passed** when host ICE candidates work. Total **57 passed + 7 skipped / 64 total**. The refactor's Linux checkpoint ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC).
-- **Current uncommitted latency-routing diff:** the observed Linux sandbox requested commands passed **23/23 engine** and **47/47 agent** (**70/70**, no skips), and the build passed; WebRTC was not rerun. Expected Windows result if every applicable test passes is **23 engine passed**, agent **47 total / 39 passed + 8 skipped**, and WebRTC **1 passed** when local ICE works: **63 passed + 8 skipped / 71 total** across the three test commands. The eight skips are the POSIX fake-helper fixture tests; the dry-run executor fence still runs. Real Windows helper checks remain the manual steps below.
+- **Published latency-routing revision:** the observed Linux sandbox requested commands passed **23/23 engine** and **47/47 agent** (**70/70**, no skips), and the build passed; WebRTC was not rerun. Expected Windows result if every applicable test passes is **23 engine passed**, agent **47 total / 39 passed + 8 skipped**, and WebRTC **1 passed** when local ICE works: **63 passed + 8 skipped / 71 total** across the three test commands. The eight skips are the POSIX fake-helper fixture tests; the dry-run executor fence still runs. Real Windows helper checks remain the manual steps below.
 
 If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
 
@@ -486,7 +486,7 @@ The source, tests, and findings are already published at `https://github.com/Bha
 Include:
 
 - Exact tested `git rev-parse HEAD`, repository URL, Windows/hardware/browser/provider/network environment.
-- Automated command output and the expected counts for the exact revision—published refactor **22 engine / 34 agent passed + 7 skipped / 1 WebRTC**, or current latency diff **23 engine / 39 agent passed + 8 skipped / 1 WebRTC**—replaced by actual counts if different.
+- Automated command output and the expected counts for the exact revision—published refactor **22 engine / 34 agent passed + 7 skipped / 1 WebRTC**, or latency-routing revision **23 engine / 39 agent passed + 8 skipped / 1 WebRTC**—replaced by actual counts if different.
 - Dry-run smoke JSON and physical-device observations.
 - Native `protocol: 1` ping, snapshot, zero-hash stale-rejection, allowlist-rejection, and harmless-click JSON plus visible-outcome notes.
 - Live diagnostics exports and manual task-outcome/wrong-click CSV.

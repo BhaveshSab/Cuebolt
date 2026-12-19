@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Command, ScreenFrame } from '../src/engine/types';
-import { WindowsNativeExecutor } from './Executors';
+import { DryRunExecutor, WindowsNativeExecutor } from './Executors';
 
 const hash = 'a'.repeat(64);
 const fakePath = resolve('agent/fixtures/fake-native-agent.cjs');
@@ -49,6 +49,39 @@ function requests(log: string): any[] {
   try { return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)); }
   catch { return []; }
 }
+
+test('dry-run execution enforces the same click-only schema and unique-target boundary', async () => {
+  const actions: string[] = [];
+  const executor = new DryRunExecutor((_command, _ok, detail) => actions.push(detail));
+  const currentFrame = frame();
+  const validClick = command();
+  assert.equal(executor.validate(validClick, currentFrame), true);
+  await executor.execute(validClick, currentFrame);
+  assert.equal(actions.length, 1);
+  assert.match(actions[0], /DRY RUN/);
+
+  const invalidCommands: Command[] = [
+    { ...validClick, type: 'type', text: 'not allowed' },
+    { ...validClick, type: 'scroll' },
+    { ...validClick, xy: [0.1, 0.1] },
+    { ...validClick, frameSensitive: false },
+    { ...validClick, target: 'missing-button' },
+  ];
+  for (const invalid of invalidCommands) {
+    assert.equal(executor.validate(invalid, currentFrame), false);
+    await assert.rejects(executor.execute(invalid, currentFrame), /Dry-run executor/);
+  }
+  const ambiguousFrame: ScreenFrame = {
+    ...currentFrame,
+    scene: {
+      ...currentFrame.scene,
+      elements: [...currentFrame.scene.elements, ...currentFrame.scene.elements],
+    },
+  };
+  assert.equal(executor.validate(validClick, ambiguousFrame), false);
+  await assert.rejects(executor.execute(validClick, ambiguousFrame), /Dry-run executor/);
+  assert.equal(actions.length, 1, 'rejected drafts never produce a successful action receipt');
+});
 
 test('native executor passes its allowlist and hash, and re-fences after approval', { skip }, async (t) => {
   const log = logFixture(t);
@@ -111,6 +144,56 @@ test('native stale responses retain StaleCommandError semantics', { skip }, asyn
   const executor = new WindowsNativeExecutor(fakePath, ['stale-button'], false, async () => true);
   try {
     await assert.rejects(executor.execute(command('stale-button'), frame('stale-button')), { name: 'StaleCommandError' });
+  } finally {
+    executor.close();
+  }
+});
+
+test('native snapshot maps compact ids to exact original UIA identities and rejects coordinate clicks', { skip }, async (t) => {
+  const log = logFixture(t);
+  process.env.FAKE_NATIVE_COMPACT_ID = '12';
+  t.after(() => { delete process.env.FAKE_NATIVE_COMPACT_ID; });
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+  try {
+    const snapshot = await executor.snapshot();
+    const element = snapshot.scene.elements[0];
+    assert.equal(element.id, '12');
+    assert.equal(element.compactId, 12);
+    const currentFrame = { ...frame('12'), semanticHash: snapshot.semanticHash, scene: snapshot.scene };
+    const click = { ...command('12'), semanticHash: snapshot.semanticHash };
+    assert.equal(executor.validate(click, currentFrame), true);
+    await executor.execute(click, currentFrame);
+    const request = requests(log).find((entry) => entry.type === 'click');
+    assert.equal(request.targetId, 'deploy-button');
+    assert.equal(request.compactId, '12');
+    assert.equal(request.expectedHash, hash);
+    assert.equal(executor.validate({ ...click, xy: [10, 20] }, currentFrame), false);
+    await assert.rejects(executor.execute({ ...click, xy: [10, 20] }, currentFrame), /Only allowlisted/);
+    const clickRequests = requests(log).filter((entry) => entry.type === 'click').length;
+    await assert.rejects(
+      executor.execute({ ...click, frameSensitive: false }, currentFrame),
+      /Only allowlisted/,
+      'execute() must not rely on the engine having called validate() first',
+    );
+    assert.equal(requests(log).filter((entry) => entry.type === 'click').length, clickRequests);
+  } finally {
+    executor.close();
+  }
+});
+
+test('native snapshot normalizes qualified UIA control metadata without trusting kind', { skip }, async (t) => {
+  logFixture(t);
+  process.env.FAKE_NATIVE_CONTROL_TYPE = 'System.Windows.Automation.ControlType.Button';
+  process.env.FAKE_NATIVE_KIND = 'card';
+  t.after(() => {
+    delete process.env.FAKE_NATIVE_CONTROL_TYPE;
+    delete process.env.FAKE_NATIVE_KIND;
+  });
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+  try {
+    const snapshot = await executor.snapshot();
+    assert.equal(snapshot.scene.elements[0].kind, 'button');
+    assert.equal(snapshot.scene.elements[0].controlType, 'System.Windows.Automation.ControlType.Button');
   } finally {
     executor.close();
   }

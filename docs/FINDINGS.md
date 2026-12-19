@@ -27,7 +27,7 @@ The real path adds three more boundaries:
 
 Deterministic tests prove that a UI change after validation drops a virtual click, stale intent/UI after approval sends **no native click request** to the fake helper, missing/truncated/error snapshots fence runtime commands, and a late snapshot cannot unlock a replacement session.
 
-A successful click also records its target for the current intent revision. A fresh-UI inference requesting that target again is dropped as `commandsDuplicate`; different targets, failed-click retries, and revised intents remain allowed. The exact three-click scripted deployment still reaches success. **Trade-off:** an intentional same-target repeat under one finalized intent is blocked and requires a revised intent; this guard does not attempt to infer whether two identical labels on different screens are semantically different tasks.
+A successful click also records its target for the current intent revision. A fresh-UI inference requesting that target again is dropped as `commandsDuplicate`; different targets and failed-click retries remain allowed. Local attempts are scoped to intent + semantic frame: pending/successful/duplicate work suppresses duplicate provider work for that frame, failure/drop wakes one provider fallback, and a fresh frame can dispatch a different local next step. The exact three-click scripted deployment still reaches success. **Trade-off:** an intentional same-target repeat under one finalized intent is blocked; a distinct accepted final utterance ID creates a new epoch, while duplicate IDs/provider segment retries remain suppressed. This guard does not infer whether two identical labels on different screens are semantically different tasks.
 
 **Residual risk:** physical input is not transactional. A user or application can change the UI after the final native fence. Input acknowledgement also does not prove task success. Human/input arbitration and post-action verification are still required.
 
@@ -41,7 +41,9 @@ Real STT introduced an additional bug during implementation: retaining finalized
 - emits only provider-final accumulated segments at `speech_final`/`UtteranceEnd`;
 - refuses to finalize interim-only speech;
 - resets accepted utterance state and suppresses duplicate endpoint finals;
-- regresses these cases in deterministic tests.
+- uses result start/channel identity when available to reject repeated final segments without blocking identical text at a new stream position;
+- assigns distinct runtime final-utterance IDs so intentional same-text repeats receive new intent epochs while repeated IDs stay suppressed;
+- regresses these cases in deterministic tests. Untimed provider messages still rely on the conservative legacy text/time fallback, and real provider behavior remains unmeasured.
 
 **Trade-off:** immediate invalidation on every hypothesis can waste provider credits. Safety invalidation should remain immediate; debouncing new model starts is a separate policy.
 
@@ -51,7 +53,7 @@ Natural model completion does not notify the semantic change signal. Another str
 
 The real runtime serializes start/stop so disconnecting during provider/native initialization cannot leave an orphaned engine or let an older startup stop a newer session. Lifecycle generations also reject late native snapshots, transcripts, usage, and action callbacks from an older session. Audio and typed intent received before a complete native target snapshot are dropped rather than queued. Native transport failure disables that helper session rather than risking crossed requests after a timeout.
 
-Gemini currently uses cancellable streaming HTTP/SSE per inference with optional existing cached content. Gemini 3 defaults to LOW global media resolution and exact-model-gated thinking levels; its app-agnostic prompt intersects live targets with the executor allowlist so generic `card` controls are not discarded, while omitting disabled/unallowlisted/zero-area elements and pixel bounds. Deepgram uses a persistent WebSocket. Provider-side cache creation/refresh, delta-only UI context, and persistent Gemini transport are not implemented. The lower-resolution/thinking settings have not been evaluated for live task quality or latency.
+Gemini uses cancellable streaming HTTP/SSE with a persistent HTTP/2 pool by default and optional existing cached content. Concurrency, abort isolation, pre-response abort/reset, session reuse, lowercase header, and early-body-cancellation regressions pass locally. Only successful EOF/parser completion sets `streamCompletedAt`; an aborted or early-terminated response is not mislabeled as a completed stream. Adaptive media keeps dense UIA scenes text-only unless sparse/visual/need_vision cues require the downscaled image. Gemini 3 uses LOW media when an image is attached and exact-model-gated thinking levels. Live prompts use bounded compact-ID mappings intersected with the original-UIA allowlist, omit live native IDs/coordinates, and fail closed for real structural metadata; legacy adapter-only scenes retain their exact-ID behavior. Exact Flash Lite alone receives the 48-token default/64 cap; other models retain 512. Standard Vertex regional/publisher/auth forms and official-origin-only Priority headers are mocked-test covered, not live-validated. Deepgram uses a persistent WebSocket. Provider-side cache creation/refresh, delta-only UI context, real sequential mode, and live quality/latency evaluation remain unimplemented or unmeasured.
 
 ## 5. What the simulated benchmark proves
 
@@ -77,15 +79,15 @@ The concurrent path executes the first complete command before the full stream a
 
 ## 6. What the real smoke tests actually establish
 
-- **18 deterministic real-adapter tests:** binary framing, command parsing, SSE boundaries, mocked Gemini media/usage/request configuration/actionable-prompt filtering, Deepgram utterance state, dry-run runtime construction/typed execution, fake-native ping/allowlist/hash/approval/stale behavior, early-input dropping, missing/truncated/error snapshot fencing, browser-to-target transitions, and late-snapshot session races.
+- **Latest automated checkpoint: 64/64 passed.** Engine/routing/perception **22/22**; agent **41/41** covering binary framing, parsing, mocked Gemini/Vertex/media/config, successful-stream timestamps and early-body cancellation, Deepgram utterance/segment identity, HTTP/2 concurrency/abort/reset/reuse, local routing and synchronous queue-drop fallback, direct executor fencing, dry-run runtime, fake-native compact mapping/fencing, early-input dropping, snapshot transitions, and late-session races; Node WebRTC **1/1** with default STUN. These are deterministic/mocked checks except for WebRTC, not live provider or physical-input proof.
 - **Node WebRTC integration:** offer/answer and JPEG, PCM, and control messages across all three data channels passed with default Google STUN. `AGENT_TEST_STUN=off` was executed separately and timed out while opening channels in this sandbox; this is not browser or production-network proof.
 - **Actual Chromium dry-run:** Vite `/agent` proxy → signaling → browser/Node WebRTC → runtime → typed instruction → complete command → explicit `DRY RUN — no OS input was sent` receipt.
 - **Actual Chromium capture with fake devices:** latest saved run captured 26 frames, encoded 25, dropped 6, and sent 17 audio packets with 0 audio drops. Screen preview, JPEG encoding/send, PCM worklet/send, drop counters, and disconnect worked without browser errors. Fake devices are not physical hardware.
 - **Diagnostics hygiene:** typed, capture, and correct-pairing smokes recursively asserted omission of ICE/TURN credential, username, pairing-code, and API-key fields. Capture also asserted JPEG-byte omission. Exports can still contain transcripts/UI text.
 - **Responsive regression:** Real agent, Live lab, Architecture, and Benchmark had zero horizontal overflow at 390 px and no browser errors.
-- **Windows compile:** .NET build and `win-x64` publish succeeded with 0 warnings/errors and produced a PE32+ executable. No Windows UI Automation or input call has run here.
+- **Windows compile:** the latest .NET Release build succeeded with 0 warnings/errors. An earlier `win-x64` publish produced a PE32+ executable, but the latest source has not been re-published or run; no Windows UI Automation or input call has run here.
 
-No live Gemini/Deepgram request, physical microphone/screen test, native Windows click, or real latency distribution has been observed.
+No new live Gemini/Deepgram request, physical microphone/screen test, native Windows click, or real latency measurement was made in this continuation. Earlier saved live-mode evidence does exist, but it contains only four acknowledged clicks with p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`; application outcomes/wrong-click labels are unverified. It fails the latency gate and is not a representative quality sample.
 
 ## 7. Remaining engineering risks
 
@@ -95,7 +97,8 @@ No live Gemini/Deepgram request, physical microphone/screen test, native Windows
 - **Conflicting human input:** version fences detect many conflicts but cannot arbitrate physical input or make it transactional.
 - **Foreground/approval:** same-machine browser focus can invalidate another app's foreground hash. Second-device approval or an explicit controlled-demo risk decision is required.
 - **Sensitive data:** no pixel/audio/accessibility redaction exists. Use a dedicated test desktop and minimal allowlist.
-- **Action coverage:** only allowlisted click, wait, and screenshot are enabled; typing, keys, scroll, and shell actions are rejected.
-- **Evaluation:** real command success, wrong-click rate, cancellation recovery, task completion, and p50/p95/p99 remain unmeasured.
+- **Action coverage:** only allowlisted id-based click, wait, and screenshot are enabled; typing, keys/hotkeys, scroll, double-click, right-click, shell, and coordinate actions are rejected at execution.
+- **Native/provider parity:** C# cross-compilation and fake-native TypeScript tests do not prove real UIA metadata/dedup/modal parity, Vertex credentials/regional support, Priority capacity, or physical input behavior.
+- **Evaluation:** saved real latency fails p95 at **1,723 ms** with only four acknowledged clicks. New real command success, wrong-click rate, cancellation recovery, task completion, sequential baseline, and p50/p95/p99 measurements are still required.
 
 The next valid acceptance gate is an on-device real-adapter benchmark with raw per-trial results—not another simulated timer run.

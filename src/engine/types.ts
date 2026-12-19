@@ -1,4 +1,16 @@
-export type CommandType = 'click' | 'type' | 'key' | 'scroll' | 'wait' | 'screenshot';
+export type CommandType =
+  | 'click'
+  | 'dblclick'
+  | 'rclick'
+  | 'type'
+  | 'key'
+  | 'hotkey'
+  | 'scroll'
+  | 'wait'
+  | 'screenshot'
+  | 'need_vision';
+
+export type ActionRoute = 'fast-path' | 'uia-text' | 'vision' | 'model';
 
 export interface Rect {
   /** Normalized to the screen: 0..1 */
@@ -9,11 +21,24 @@ export interface Rect {
 }
 
 export interface UiElement {
+  /** Compact per-frame id in live UIA frames; legacy id in virtual/legacy frames. */
   id: string;
+  /** Original UI Automation identity used by the exact executor allowlist. */
+  uiaId?: string;
+  compactId?: number;
   label: string;
   rect: Rect;
-  kind?: 'button' | 'input' | 'toggle' | 'card';
+  kind?: 'button' | 'input' | 'toggle' | 'card' | 'slider' | 'menu' | 'tab' | 'list' | 'tree' | 'hyperlink' | 'other';
+  /** Real UIA metadata; unlike kind, this is not a best-effort classification. */
+  controlType?: string;
+  controlPatterns?: string[];
   enabled?: boolean;
+  offscreen?: boolean;
+  focused?: boolean;
+  modal?: boolean;
+  /** Local native mapping only. These are never serialized into a Gemini prompt. */
+  centerX?: number;
+  centerY?: number;
 }
 
 export interface ScreenScene {
@@ -23,6 +48,8 @@ export interface ScreenScene {
   status?: 'idle' | 'running' | 'success' | 'warning';
   message?: string;
   elements: UiElement[];
+  /** Set by the trusted native collector, not inferred from an app name. */
+  accessibility?: 'ui-automation';
 }
 
 export interface FrameMedia {
@@ -57,6 +84,8 @@ export interface AudioChunk {
   text?: string;
   /** Endpoint hint for the default demo STT; a real transcriber returns its own final flag. */
   final: boolean;
+  /** Stable identity of one accepted final utterance; distinct repeats need distinct IDs. */
+  utteranceId?: string;
   at?: number;
   media?: AudioMedia;
 }
@@ -64,6 +93,8 @@ export interface AudioChunk {
 export interface TranscriptUpdate {
   text: string;
   final: boolean;
+  /** Optional provider/runtime identity used to distinguish a repeat from a duplicate notification. */
+  utteranceId?: string;
 }
 
 export interface IntentState extends TranscriptUpdate {
@@ -75,11 +106,19 @@ export interface IntentState extends TranscriptUpdate {
 export interface CommandDraft {
   id: string;
   type: CommandType;
+  /** Compact target id, resolved locally to uiaId before native input. */
   target?: string;
   text?: string;
+  keys?: string[];
+  /** Parsed for diagnostics only; the safe native executor rejects xy-only input. */
+  xy?: [number, number];
   label: string;
   /** Wait/screenshot commands can survive a UI version change. */
   frameSensitive?: boolean;
+  /** Set by trusted routing code, never accepted from model JSON. */
+  route?: ActionRoute;
+  requestId?: string;
+  origin?: 'local' | 'model';
 }
 
 export interface Command extends CommandDraft {
@@ -105,6 +144,15 @@ export interface ModelInput {
 
 export interface ModelAdapter {
   stream(input: ModelInput): AsyncIterable<ModelEvent>;
+  /** Optional non-executing interim-speech preparation/connection warm-up. */
+  prewarm?(input: ModelInput): void;
+  /** Close persistent provider transport when the runtime stops. */
+  close?(): void;
+}
+
+export interface LocalCommandRouter {
+  resolve(input: ModelInput): CommandDraft | null;
+  prewarm?(input: ModelInput): void;
 }
 
 export interface Executor {
@@ -132,9 +180,11 @@ export interface EngineStats {
   inferenceErrors: number;
   intentRevisions: number;
   commandsStreamed: number;
+  commandsLocal: number;
   commandsExecuted: number;
   commandsStale: number;
   commandsDuplicate: number;
+  inferencesSuppressed: number;
   commandsInvalid: number;
   executionErrors: number;
   queueDropped: number;
@@ -159,6 +209,8 @@ export type TranscribeAdapter = (
 export interface EngineOptions {
   model: ModelAdapter;
   executor: Executor;
+  /** Optional conservative direct-command router; it never bypasses execution fences. */
+  localRouter?: LocalCommandRouter;
   /** Optional streaming STT. The default adapter consumes demo chunk.text. */
   transcribe?: TranscribeAdapter;
   now?: () => number;
@@ -166,6 +218,11 @@ export interface EngineOptions {
   minInferenceIntervalMs?: number;
   /** Bounded action queue; fresh spatial work is never allowed to grow without limit. */
   actionQueueLimit?: number;
+  /**
+   * Live default is false: a completed intent is not re-planned on UI-only changes.
+   * The virtual demo can opt in to its legacy visual replanning behavior.
+   */
+  allowPostActionUiInference?: boolean;
   onEvent?: (event: EngineEvent) => void;
 }
 
@@ -175,9 +232,11 @@ export const defaultStats = (): EngineStats => ({
   framesCoalesced: 0,
   inferencesStarted: 0,
   inferencesCancelled: 0,
+  inferencesSuppressed: 0,
   inferenceErrors: 0,
   intentRevisions: 0,
   commandsStreamed: 0,
+  commandsLocal: 0,
   commandsExecuted: 0,
   commandsStale: 0,
   commandsDuplicate: 0,

@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { SkyDiveEngine, commandStaleReason } from '../src/engine/SkyDiveEngine';
-import type { Command, EngineEvent, ScreenFrame } from '../src/engine/types';
+import type { ActionRoute, Command, EngineEvent, ModelAdapter, ScreenFrame } from '../src/engine/types';
 import type { FramePacket, HostControlMessage } from '../src/shared/realProtocol';
 import type { AgentConfig } from './config';
 import { validateLiveConfig } from './config';
 import { DeepgramStt } from './DeepgramStt';
 import { DryRunModel } from './DryRunModel';
 import { DryRunExecutor, WindowsNativeExecutor, type NativeSnapshot, type NativeSnapshotProvider } from './Executors';
-import { GeminiModelAdapter, type GeminiUsage } from './GeminiModelAdapter';
+import { GeminiModelAdapter, type GeminiRequestTiming, type GeminiUsage } from './GeminiModelAdapter';
+import { LocalCommandRouter, type LocalRouteDiagnostic } from './LocalCommandRouter';
 
 export interface ActionTiming {
   commandId: string;
@@ -21,6 +22,9 @@ export interface ActionTiming {
   actionAt: number;
   finalIntentToActionMs: number;
   latestStimulusToActionMs: number;
+  route?: ActionRoute;
+  requestId?: string;
+  origin?: 'local' | 'model';
   detail: string;
 }
 
@@ -31,6 +35,8 @@ interface RuntimeMetrics {
   frameTransportMs: number[];
   actionTimings: ActionTiming[];
   usage: GeminiUsage;
+  providerRequests: GeminiRequestTiming[];
+  routes: LocalRouteDiagnostic[];
   mode: 'dry-run' | 'live';
   nativeState?: string;
   engine?: unknown;
@@ -39,12 +45,14 @@ interface RuntimeMetrics {
 /** Owns real adapters and bridges WebRTC input to the existing four-loop engine. */
 export class AgentRuntime {
   private engine: SkyDiveEngine | null = null;
+  private model: ModelAdapter | null = null;
   private executor: (NativeSnapshotProvider & { validate(command: Command, frame: ScreenFrame): boolean; execute(command: Command, frame: ScreenFrame): Promise<void>; close(): void }) | null = null;
   private stt: DeepgramStt | null = null;
   private nativePoll: ReturnType<typeof setInterval> | null = null;
   private nativeSnapshot: NativeSnapshot | null = null;
   private nativeSnapshotBusy = false;
   private lifecycleGeneration = 0;
+  private finalUtteranceSequence = 0;
   private lastNativeErrorAt = 0;
   private latestPacket: FramePacket | null = null;
   private lastSemanticHash = '';
@@ -95,12 +103,16 @@ export class AgentRuntime {
     this.metrics = this.freshMetrics();
     this.nativeSnapshot = null;
     this.nativeSnapshotBusy = false;
+    this.finalUtteranceSequence = 0;
     this.lastSemanticHash = '';
     this.uiVersion = 0;
     this.lastNativeErrorAt = 0;
-    let model;
+    let model: ModelAdapter;
+    let localRouter: LocalCommandRouter | undefined;
+    this.model = null;
     if (this.config.dryRun) {
       model = new DryRunModel();
+      this.model = model;
       this.executor = new DryRunExecutor((command, ok, detail) => this.recordAction(command, ok, detail));
     } else {
       model = new GeminiModelAdapter({
@@ -111,9 +123,29 @@ export class AgentRuntime {
         thinkingBudget: this.config.gemini.thinkingBudget,
         thinkingLevel: this.config.gemini.thinkingLevel,
         mediaResolution: this.config.gemini.mediaResolution,
+        mediaMode: this.config.gemini.mediaMode,
+        maxOutputTokens: this.config.gemini.maxOutputTokens,
+        elementLimit: this.config.gemini.elementLimit,
+        transport: this.config.gemini.transport,
+        priorityPayGo: this.config.gemini.priorityPayGo,
+        priorityOnly: this.config.gemini.priorityOnly,
+        accessToken: this.config.gemini.accessToken,
+        vertexProject: this.config.gemini.vertexProject,
+        vertexLocation: this.config.gemini.vertexLocation,
+        logPrompts: this.config.gemini.logPrompts,
         allowedTargets: this.config.allowedTargets,
         onUsage: (usage) => {
           if (generation === this.lifecycleGeneration) this.metrics.usage = usage;
+        },
+        onTiming: (timing) => this.recordProviderTiming(generation, timing),
+      });
+      this.model = model;
+      localRouter = new LocalCommandRouter({
+        allowedTargets: this.config.allowedTargets,
+        onDiagnostic: (diagnostic) => {
+          if (generation !== this.lifecycleGeneration) return;
+          this.metrics.routes.push(diagnostic);
+          if (this.metrics.routes.length > 256) this.metrics.routes.shift();
         },
       });
       this.executor = new WindowsNativeExecutor(
@@ -144,7 +176,15 @@ export class AgentRuntime {
         // STT callbacks can arrive after the target changes or disconnects.
         // Never feed them into an engine that is no longer safely targeted.
         if (!this.running || (!this.config.dryRun && this.nativeState !== 'ready')) return;
-        this.engine?.pushAudio({ text: update.text, final: update.final, at: Date.now() });
+        const utteranceId = update.final
+          ? `stt-${generation}-${++this.finalUtteranceSequence}`
+          : undefined;
+        this.engine?.pushAudio({
+          text: update.text,
+          final: update.final,
+          ...(utteranceId ? { utteranceId } : {}),
+          at: Date.now(),
+        });
       };
       this.stt.onStatus = (state) => {
         if (generation === this.lifecycleGeneration) this.sendControl({ type: 'status', state: `stt:${state}` });
@@ -164,11 +204,16 @@ export class AgentRuntime {
       }
     }
 
+    this.model = model;
     this.engine = new SkyDiveEngine({
       model,
+      localRouter,
       executor: this.executor,
       now: () => Date.now(),
       minInferenceIntervalMs: 500,
+      // Live UI-only changes after an acknowledged click must not open another
+      // provider stream for the same finalized intent revision.
+      allowPostActionUiInference: false,
       onEvent: (event) => this.forwardEvent(event),
     });
     this.engine.start();
@@ -264,7 +309,8 @@ export class AgentRuntime {
     const cleaned = text.trim().slice(0, 4096);
     if (!cleaned || !this.engine || !this.running) return;
     if (!this.config.dryRun && this.nativeState !== 'ready') return;
-    this.engine.pushAudio({ text: cleaned, final: true, at: Date.now() });
+    const utteranceId = `typed-${this.lifecycleGeneration}-${++this.finalUtteranceSequence}`;
+    this.engine.pushAudio({ text: cleaned, final: true, utteranceId, at: Date.now() });
     this.sendControl({ type: 'transcript', text: cleaned, final: true });
   }
 
@@ -281,6 +327,11 @@ export class AgentRuntime {
       ...this.metrics,
       frameTransportMs: [...this.metrics.frameTransportMs],
       actionTimings: this.metrics.actionTimings.map((timing) => ({ ...timing })),
+      providerRequests: this.metrics.providerRequests.map((request) => ({
+        ...request,
+        usage: request.usage ? { ...request.usage } : undefined,
+      })),
+      routes: this.metrics.routes.map((route) => ({ ...route })),
       nativeState: this.nativeState,
       engine: this.engine?.getSnapshot(),
     };
@@ -313,6 +364,8 @@ export class AgentRuntime {
     this.approvals.clear();
     await this.engine?.stop();
     this.engine = null;
+    this.model?.close?.();
+    this.model = null;
     this.stt?.close();
     this.stt = null;
     this.executor?.close();
@@ -392,6 +445,19 @@ export class AgentRuntime {
     });
   }
 
+  private recordProviderTiming(generation: number, timing: GeminiRequestTiming): void {
+    if (generation !== this.lifecycleGeneration) return;
+    const copy: GeminiRequestTiming = {
+      ...timing,
+      usage: timing.usage ? { ...timing.usage } : undefined,
+    };
+    const index = this.metrics.providerRequests.findIndex((request) => request.requestId === copy.requestId);
+    if (index >= 0) this.metrics.providerRequests[index] = copy;
+    else this.metrics.providerRequests.push(copy);
+    if (this.metrics.providerRequests.length > 256) this.metrics.providerRequests.shift();
+    if (copy.streamCompletedAt !== undefined || copy.error) this.publishMetrics();
+  }
+
   private recordAction(command: Command, ok: boolean, detail: string): void {
     const actionAt = Date.now();
     const finalIntentToActionMs = actionAt - command.intentAt;
@@ -407,6 +473,9 @@ export class AgentRuntime {
       actionAt,
       finalIntentToActionMs,
       latestStimulusToActionMs: actionAt - Math.max(command.intentAt, command.frameAt),
+      route: command.route,
+      requestId: command.requestId,
+      origin: command.origin,
       detail: detail.slice(0, 500),
     };
     this.metrics.actionTimings.push(timing);
@@ -431,6 +500,8 @@ export class AgentRuntime {
       frameTransportMs: [],
       actionTimings: [],
       usage: {},
+      providerRequests: [],
+      routes: [],
       mode: this.config.dryRun ? 'dry-run' : 'live',
     };
   }

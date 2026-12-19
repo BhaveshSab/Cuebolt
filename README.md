@@ -2,7 +2,7 @@
 
 A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini, Deepgram, and a Windows UI Automation helper.
 
-> **Current boundary:** the virtual orchestration and browser↔Node dry-run transport are executable and tested. The Windows helper cross-compiles, but has not run on a Windows desktop. Gemini/Deepgram network calls, physical devices, native input, and real end-to-end p95 < 1,000 ms are **not validated**. The simulated benchmark is not evidence of real-world latency.
+> **Current boundary:** the virtual/router orchestration, deterministic adapters, HTTP/2 transport tests, and browser↔Node dry-run transport are executable and tested. The Windows helper cross-compiles, but has not run on a Windows desktop. Live provider acceptance, physical devices, native input, and task quality remain unvalidated. The saved real-evidence summary has p95 **1,723 ms**, so the real p95 < 1,000 ms gate is **failing**, not merely unmeasured; the current refactor has no new real latency measurement. The simulated benchmark is not evidence of real-world latency.
 >
 > See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
@@ -10,15 +10,15 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 | Path | State | Evidence |
 | --- | --- | --- |
-| Four-loop virtual engine | Working | 8 deterministic race/fencing/repeat-suppression tests |
+| Four-loop engine, local routing, and perception | Working in virtual/mocked tests | **22/22** engine/routing/perception tests, including fencing, asynchronous and queue-drop fallback, fresh-frame multi-step, duplicate, and repeated-final-utterance cases |
 | Sequential vs concurrent harness | Working, simulated | 7 paired raw trials in `benchmarks/latest.json` |
-| Protocol/provider/executor adapters | Implemented; deterministic tests pass | 18 tests, including mocked Gemini request bodies, Deepgram, fake-native fencing, and runtime snapshot/session races |
-| Node↔Node WebRTC | Default STUN works in the sandbox; host-candidate-only mode failed here | Offer/answer plus JPEG, PCM, and control channels with STUN; `AGENT_TEST_STUN=off` timed out |
-| Chromium→Vite proxy→Node host | Working in dry-run | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
+| Protocol/provider/executor adapters | Implemented; deterministic tests pass | **41/41** agent tests, including mocked Gemini/Vertex request bodies, successful-stream timestamp semantics, early-body cancellation, Deepgram segment identity, HTTP/2 races, config boundaries, direct executor fencing, and runtime snapshot/session races |
+| Node↔Node WebRTC | Default STUN works in the sandbox; host-candidate-only mode failed here | **1/1** offer/answer plus JPEG, PCM, and control channels with STUN; `AGENT_TEST_STUN=off` timed out |
+| Chromium→Vite proxy→Node host | Working in dry-run at the earlier smoke checkpoint | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
 | Chromium screen/microphone capture | Transport tested with Chromium fake devices | JPEG and 16 kHz PCM observed; drop counters exercised; no browser errors |
-| Windows UI Automation / `SendInput` helper | Source complete for the narrow milestone; **unrun on Windows** | .NET build and `win-x64` publish succeeded with 0 warnings/errors |
-| Live Gemini + Deepgram + physical hardware + native click | **Not validated** | No credentials or Windows desktop access was available |
-| Real p50/p95/p99 and wrong-click rate | **Not measured** | Must be measured on the target Windows/network setup |
+| Windows UI Automation / `SendInput` helper | Source builds; **unrun on Windows** | Latest .NET Release build succeeded with 0 warnings/errors; no physical input claim |
+| Live Gemini + Deepgram + physical hardware + native click | **Not validated to acceptance standard** | Mocked/cross-compiled checks only in this continuation; manual Windows/provider gates remain |
+| Real p50/p95/p99 and wrong-click rate | **Saved latency evidence fails; quality unlabeled** | Four earlier acknowledged clicks: p50 928 ms, p95/p99 1,723 ms; new representative runs and manual outcome labels required |
 
 ## Run the virtual lab
 
@@ -78,7 +78,7 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
    GEMINI_MODEL=choose-a-current-fast-multimodal-model
    DEEPGRAM_API_KEY=...
    WINDOWS_AGENT_PATH=C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
-   AGENT_ALLOWED_TARGETS=deploy-button
+   AGENT_ALLOWED_TARGETS=harmless-button
    AGENT_REQUIRE_APPROVAL=true
    ```
 
@@ -86,15 +86,15 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
 
 4. Run `npm run build` and `npm run agent:host`, then open `http://127.0.0.1:8787` and select **Real agent**. Alternatively use the Vite proxy during development. After **Share screen + mic**, switch to the harmless target window and wait until the console shows **Native: ready** before speaking. The helper is pinged at startup, but frames and spatial input are held until that target snapshot is stable. Early audio/typed intent is dropped rather than queued, and a late snapshot from a disconnected session cannot unlock its replacement.
 
-The current live executor accepts only **allowlisted click, wait, and screenshot** commands. Typing, keys, scrolling, shell execution, and arbitrary coordinates are rejected. Gemini calls use streaming HTTP/SSE; Deepgram uses a persistent streaming WebSocket. Optional Gemini `cachedContent` must already exist—the host does not create or manage a cache.
+The current live executor accepts only **allowlisted id-based click, wait, and screenshot** commands. Typing, keys, hotkeys, scrolling, double-click, right-click, shell execution, and arbitrary/coordinate clicks are rejected at execution even if the diagnostic parser can represent them. Gemini calls use streaming HTTP/SSE with a persistent HTTP/2 pool by default (fetch is configurable); Deepgram uses a persistent streaming WebSocket. Optional Gemini `cachedContent` must already exist—the host does not create or manage a cache.
 
 ### Gemini 3 prompt/latency controls
 
-Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking uses `thinkingLevel`, never `thinkingBudget`: supported models default to `MINIMAL`, documented models without `MINIMAL` use `LOW`, and unknown Gemini 3 aliases receive no automatic thinking field. Older models retain optional `thinkingBudget`. `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` provide explicit overrides; the thinking-level override is accepted only for Gemini 3.x models. See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the capability table.
+When an image is actually attached, Gemini 3 requests default to `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`; dense UIA-first requests can remain text-only, while sparse scenes, generic visual cues, or `need_vision` can select the downscaled image route. Thinking uses `thinkingLevel`, never `thinkingBudget`: supported models default to `MINIMAL`, documented models without `MINIMAL` use `LOW`, and unknown Gemini 3 aliases receive no automatic thinking field. Older models retain optional `thinkingBudget`. `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` provide explicit overrides; the thinking-level override is accepted only for Gemini 3.x models. Exact `gemini-3.5-flash-lite` (including an optional `models/` prefix, case-insensitively) defaults to **48** output tokens and is capped at **64**; other models retain **512** default/maximum. Unset or blank `GEMINI_MAX_OUTPUT_TOKENS` defers to those adapter defaults. See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the capability table and Vertex configuration.
 
-For every app, live prompt targets are exact `id`/`label`/`kind` entries intersected with `AGENT_ALLOWED_TARGETS`—the same allowlist enforced by the executor—and filtered for enabled state and positive bounds. This works when UIA reports controls as any kind, including generic `card`; disabled controls, unallowlisted layout panes, zero-area elements, and normalized bounds are omitted. Adapter-only scenes without a live allowlist retain the `button`/`toggle` capability filter. UI Automation—not pixel OCR—resolves the final click target. After a successful click, the engine suppresses another click to that target within the same intent revision and increments `commandsDuplicate`. Different targets still support multi-step plans, and a revised intent rearms the target. An intentional repeated click to the same target therefore requires a new finalized intent; UI-triggered inference is not globally disabled.
+For every app, live prompt targets are bounded, ranked `compactId|kind|label` lines intersected with `AGENT_ALLOWED_TARGETS` by their original UIA identity and filtered for enabled state, positive bounds, and generic interactive metadata. Live compact frames omit raw coordinates, center points, bounds, and native IDs from the prompt; legacy/adapter-only scenes without compact IDs can still use their exact legacy IDs. Compact IDs are local to a hashed native snapshot; the trusted host maps them back to the exact original UIA identity, and the native helper independently rechecks the allowlist, hash, foreground, bounds, hit test, and intent fence. Real structural/noninteractive metadata fails closed; the legacy generic-`card` fallback is limited to scenes without real UIA metadata and an exact allowlist. Adapter-only scenes without a live allowlist retain the narrow `button`/`toggle` capability filter. UI Automation—not pixel OCR—resolves the final click target. After a successful click, the engine suppresses another click to that target within the same intent revision and increments `commandsDuplicate`. A fresh semantic frame can dispatch a different local next step; a failed/dropped local attempt wakes one provider fallback instead of looping forever. Distinct accepted final utterance IDs allow an intentional same-text repeat, while repeated IDs/provider segment retries remain suppressed.
 
-These are payload/orchestration changes, **not measured real-world latency or quality results**. Validate provider acceptance, exact-target selection, task success, and wrong-click rate on the Windows PC; use the overrides to raise resolution/thinking if quality regresses.
+These are payload/orchestration changes, **not measured real-world latency or quality results**. Vertex configuration supports the documented global, US/EU `.rep.` multi-region, and standard `REGION-aiplatform.googleapis.com` hosts with publisher-model paths and OAuth bearer auth; Priority PayGo is opt-in and restricted to recognized official Vertex origins. AI Studio regional hostnames are not guessed—use an explicit `GEMINI_BASE_URL` after verifying the provider documentation. Mocked URL/header tests do not prove credentials, regional model support, Priority capacity, exact-target selection, task success, or wrong-click rate; validate those on the Windows PC and use the overrides to raise resolution/thinking if quality regresses.
 
 ### Foreground and approval constraint
 
@@ -104,10 +104,10 @@ The native helper intentionally targets only the **foreground** window. On one P
 
 ```bash
 npm run build                 # TypeScript + Vite production bundle
-npm test                      # 8 virtual engine tests
-npm run agent:test            # 18 deterministic real-adapter/runtime tests
+npm test                      # 22 engine/live-routing/perception tests
+npm run agent:test            # 41 deterministic adapter/config/transport/runtime tests
 npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test
-npm run test:all              # 27 tests with the default STUN configuration
+npm run test:all              # 64 tests with the default STUN configuration
 
 # With a .NET 8 SDK (separate from the Node build):
 dotnet build native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release
@@ -132,6 +132,8 @@ npm run diagnostics:summary -- ./benchmarks/diagnostics --out ./benchmarks/real-
 ```
 
 The summarizer always excludes dry-run/unknown-mode files, deduplicates repeated action exports, and calculates nearest-rank p50/p95/p99 for successful click acknowledgements. `finalIntentToActionMs` means **host receipt of final intent → executor acknowledgement**, not speech start or verified task completion. Frame-transport samples are reported per file because cumulative exports cannot be pooled safely. Input acknowledgement is not task success, and this command does not provide the still-required same-model real sequential baseline.
+
+The existing ignored `.cache/latency-check-summary.json` is earlier live-mode evidence, not a new run of this refactor: four acknowledged clicks `[799, 928, 1370, 1723]` produce p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`; per-file frame transport p95 is **22.5 ms**. Application outcomes and wrong-click labels are unverified, so this is both a failing latency gate and an insufficient quality sample.
 
 ## Simulated benchmark result
 

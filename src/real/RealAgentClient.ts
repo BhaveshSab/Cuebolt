@@ -360,7 +360,10 @@ export class RealAgentClient {
     const width = video.videoWidth;
     const height = video.videoHeight;
     if (!width || !height) throw new Error('Shared screen has no video dimensions');
-    const scale = Math.min(1, 1280 / width);
+    // The preview uses the original display stream; this canvas is only the
+    // provider transport. A 448px short edge keeps vision fallback within the
+    // requested 384–512px range while the 1280px cap bounds extreme aspect ratios.
+    const scale = Math.min(1, 448 / Math.min(width, height), 1280 / width);
     const canvas = document.createElement('canvas');
     canvas.width = Math.round(width * scale);
     canvas.height = Math.round(height * scale);

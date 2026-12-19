@@ -72,7 +72,8 @@ internal static class Program
                     case "click":
                         string targetId = RequiredString(root, "targetId");
                         string expectedHash = RequiredString(root, "expectedHash");
-                        Add(response, bridge.Click(targetId, expectedHash));
+                        string? compactId = OptionalString(root, "compactId");
+                        Add(response, bridge.Click(targetId, expectedHash, compactId));
                         break;
                     default:
                         response["ok"] = false;
@@ -99,6 +100,13 @@ internal static class Program
     {
         if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind != JsonValueKind.String)
             throw new JsonException($"{name} must be a string");
+        return value.GetString() ?? "";
+    }
+
+    private static string? OptionalString(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.String) throw new JsonException($"{name} must be a string");
         return value.GetString() ?? "";
     }
 

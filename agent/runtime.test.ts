@@ -57,6 +57,27 @@ test('dry-run runtime constructs, starts, and executes a typed command without O
   assert.equal(runtime.isRunning, false);
 });
 
+test('typed repeated instructions receive distinct final utterance identities', async () => {
+  const runtime = new AgentRuntime(dryRunConfig());
+  const internal = runtime as any;
+  const chunks: Array<{ text?: string; final: boolean; utteranceId?: string }> = [];
+  internal.running = true;
+  internal.engine = {
+    pushAudio: (chunk: { text?: string; final: boolean; utteranceId?: string }) => chunks.push(chunk),
+    stop: async () => undefined,
+  };
+  try {
+    runtime.instruction('Repeat this command');
+    runtime.instruction('Repeat this command');
+    assert.equal(chunks.length, 2);
+    assert.equal(chunks[0].text, chunks[1].text);
+    assert.notEqual(chunks[0].utteranceId, chunks[1].utteranceId);
+    assert.ok(chunks.every((chunk) => chunk.final && chunk.utteranceId));
+  } finally {
+    await runtime.stop();
+  }
+});
+
 const hashA = 'a'.repeat(64);
 const hashB = 'b'.repeat(64);
 const hashC = 'c'.repeat(64);

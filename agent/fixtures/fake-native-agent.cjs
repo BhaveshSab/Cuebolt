@@ -27,10 +27,12 @@ lines.on('line', (line) => {
       truncated: false,
       elements: [{
         id: 'deploy-button', automationId: 'deploy-button', name: 'Deploy', label: 'Deploy',
-        controlType: 'Button', kind: 'button', enabled: true,
+        controlType: process.env.FAKE_NATIVE_CONTROL_TYPE || 'Button',
+        kind: process.env.FAKE_NATIVE_KIND || 'button', enabled: true,
         rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
         bounds: { left: 10, top: 10, right: 110, bottom: 60, width: 100, height: 50 },
         runtimeId: [1, 2, 3],
+        compactId: process.env.FAKE_NATIVE_COMPACT_ID ? Number(process.env.FAKE_NATIVE_COMPACT_ID) : undefined,
       }],
     });
   } else if (request.type === 'click') {

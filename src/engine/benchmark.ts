@@ -87,6 +87,9 @@ export async function runConcurrentOnce(
     model,
     executor,
     minInferenceIntervalMs: config.minInferenceIntervalMs,
+    // Keep the scripted historical benchmark's workload unchanged; it is not
+    // evidence for the strict live post-action policy or real latency.
+    allowPostActionUiInference: true,
   });
   const startedAt = monotonicNow();
   producing = true;

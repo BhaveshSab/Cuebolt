@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { delay } from '../src/engine/async';
 import type { Command, Executor, ScreenFrame, ScreenScene, UiElement } from '../src/engine/types';
+import { normalizedMetadata, uiaIdentity } from '../src/engine/perception';
 
 export interface NativeSnapshot {
   semanticHash: string;
@@ -71,7 +72,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
 
   private acceptOutput(chunk: string): void {
     this.inputBuffer += chunk;
-    if (this.inputBuffer.length > 2_000_000) {
+    if (this.inputBuffer.length > 16_000_000) {
       this.fail(new Error('Windows agent response exceeded the bounded buffer'));
       return;
     }
@@ -130,21 +131,40 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     if (typeof response.semanticHash !== 'string' || !/^[a-f0-9]{64}$/.test(response.semanticHash)) {
       throw new Error('Native snapshot returned an invalid semantic hash');
     }
-    if (!Array.isArray(response.elements) || response.elements.length > 256) {
+    if (!Array.isArray(response.elements) || response.elements.length > 2048) {
       throw new Error('Native snapshot returned an invalid element list');
     }
-    const elements = response.elements.map((element: any): UiElement => ({
-      id: String(element.id ?? '').slice(0, 128),
-      label: String(element.label ?? element.name ?? element.id ?? '').slice(0, 256),
+    const elements = response.elements.map((element: any): UiElement => {
+      const originalId = String(element.uiaId ?? element.id ?? '').slice(0, 128);
+      const parsedCompactId = Number(element.compactId);
+      const compactId = Number.isInteger(parsedCompactId) && parsedCompactId > 0 ? parsedCompactId : undefined;
+      const patterns = Array.isArray(element.controlPatterns ?? element.patterns)
+        ? (element.controlPatterns ?? element.patterns).map((pattern: unknown) => String(pattern).slice(0, 128)).slice(0, 32)
+        : undefined;
+      return {
+        // Live compact ids are local to this semantic frame. Legacy/fake
+        // snapshots without compactId retain their original id for compatibility.
+        id: compactId ? String(compactId) : originalId,
+        uiaId: originalId || undefined,
+        compactId,
+        label: String(element.label ?? element.name ?? '').slice(0, 256),
         rect: {
           x: finite(element.rect?.x),
           y: finite(element.rect?.y),
           width: finite(element.rect?.width),
           height: finite(element.rect?.height),
         },
-      kind: ['button', 'input', 'toggle', 'card'].includes(element.kind) ? element.kind : 'card',
-      enabled: element.enabled !== false,
-    })).filter((element: UiElement) => element.id && element.rect.width > 0 && element.rect.height > 0);
+        kind: normalizeKind(element.kind, element.controlType),
+        controlType: typeof element.controlType === 'string' ? element.controlType.slice(0, 128) : undefined,
+        controlPatterns: patterns,
+        enabled: element.enabled !== false,
+        offscreen: element.offscreen === true,
+        focused: element.focused === true,
+        modal: element.modal === true,
+        centerX: optionalFinite(element.centerX),
+        centerY: optionalFinite(element.centerY),
+      };
+    }).filter((element: UiElement) => element.id && element.rect.width > 0 && element.rect.height > 0);
     return {
       semanticHash: response.semanticHash,
       capturedAt: Date.now(),
@@ -154,6 +174,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
         name: 'windows-live',
         title: String(response.foregroundWindow ?? 'Windows foreground window').slice(0, 512),
         subtitle: response.truncated === true ? 'UI Automation snapshot — INCOMPLETE; input disabled' : 'UI Automation snapshot',
+        accessibility: 'ui-automation',
         elements,
         status: response.truncated === true ? 'warning' : 'idle',
       },
@@ -162,14 +183,30 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
 
   validate(command: Command, frame: ScreenFrame): boolean {
     if (command.type === 'wait' || command.type === 'screenshot') return true;
-    if (command.type !== 'click' || command.frameSensitive === false) return false;
-    if (!command.target || !this.allowedTargets.includes(command.target)) return false;
+    // The broader universal schema is deliberately fail-closed here. In
+    // particular, xy-only vision output never becomes an arbitrary OS click.
+    if (command.type !== 'click' || command.frameSensitive === false || command.xy) return false;
+    if (!command.target) return false;
     if (command.uiVersion !== frame.uiVersion || command.semanticHash !== frame.semanticHash) return false;
+    const target = this.resolveTarget(command, frame);
+    return Boolean(target && this.allowedTargets.includes(uiaIdentity(target)) &&
+      target.enabled !== false && target.offscreen !== true && target.rect.width > 0 && target.rect.height > 0);
+  }
+
+  private resolveTarget(command: Command, frame: ScreenFrame): UiElement | null {
+    if (!command.target) return null;
     const matches = frame.scene.elements.filter((element) => element.id === command.target);
-    return matches.length === 1 && matches[0].enabled !== false && matches[0].rect.width > 0 && matches[0].rect.height > 0;
+    // Compact ids must be unique within the frame. Legacy ids retain the old
+    // exact-match behavior and are never guessed from a label or coordinate.
+    return matches.length === 1 ? matches[0] : null;
   }
 
   async execute(command: Command, frame: ScreenFrame): Promise<void> {
+    // Execution is a public executor boundary too; do not rely solely on the
+    // engine having called validate() before queueing this command.
+    if (!this.validate(command, frame)) {
+      throw new Error('Only allowlisted id-based click, wait, and screenshot commands are enabled');
+    }
     if (command.type === 'wait') {
       await delay(Math.min(1000, Number(command.text) || 35));
       this.assertCurrent(command, frame);
@@ -180,7 +217,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       this.assertCurrent(command, frame);
       return;
     }
-    if (command.type !== 'click') throw new Error('Only allowlisted click, wait, and screenshot commands are enabled');
+    if (command.type !== 'click' || command.xy) throw new Error('Only allowlisted id-based click, wait, and screenshot commands are enabled');
 
     this.assertCurrent(command, frame);
     if (this.requireApproval && !(await this.approvalHandler(command))) {
@@ -189,8 +226,17 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     }
     // Approval is an await: re-fence the latest intent and UI before requesting input.
     this.assertCurrent(command, frame);
+    const target = this.resolveTarget(command, frame);
+    if (!target || !this.allowedTargets.includes(uiaIdentity(target))) {
+      throw new Error('Compact target no longer resolves to the exact allowlisted UIA identity');
+    }
     const response = await this.request<any>('click', {
-      targetId: command.target,
+      // The model only ever sees the compact id. The trusted host maps it back
+      // to the original UIA identity immediately before the native request.
+      targetId: uiaIdentity(target),
+      compactId: target.compactId !== undefined
+        ? String(target.compactId)
+        : (target.id === uiaIdentity(target) ? undefined : target.id),
       expectedHash: command.semanticHash,
     }, 10_000);
     // The helper independently takes a fresh snapshot, checks the same hash and
@@ -227,10 +273,14 @@ export class DryRunExecutor implements Executor, NativeSnapshotProvider {
 
   validate(command: Command, frame: ScreenFrame): boolean {
     if (command.type === 'wait' || command.type === 'screenshot') return true;
-    return Boolean(command.target && frame.scene.elements.some((element) => element.id === command.target));
+    if (command.type !== 'click' || command.frameSensitive === false || command.xy || !command.target) return false;
+    return frame.scene.elements.filter((element) => element.id === command.target).length === 1;
   }
 
-  async execute(command: Command): Promise<void> {
+  async execute(command: Command, frame: ScreenFrame): Promise<void> {
+    if (!this.validate(command, frame)) {
+      throw new Error('Dry-run executor accepts only unique id-based click, wait, and screenshot commands');
+    }
     await delay(command.type === 'wait' ? 5 : 20);
     this.onAction(command, true, 'DRY RUN — no OS input was sent');
   }
@@ -246,6 +296,29 @@ export class DryRunExecutor implements Executor, NativeSnapshotProvider {
   }
 
   close(): void {}
+}
+
+function normalizeKind(kind: unknown, controlType: unknown): UiElement['kind'] {
+  const type = normalizedMetadata(String(controlType ?? ''));
+  if (type === 'button') return 'button';
+  if (type === 'edit' || type === 'combobox') return 'input';
+  if (type === 'checkbox' || type === 'radiobutton' || type === 'togglebutton') return 'toggle';
+  if (type === 'menuitem') return 'menu';
+  if (type === 'tabitem') return 'tab';
+  if (type === 'listitem') return 'list';
+  if (type === 'treeitem') return 'tree';
+  if (type === 'slider') return 'slider';
+  if (type === 'hyperlink') return 'hyperlink';
+  const value = normalizedMetadata(String(kind ?? ''));
+  if (['button', 'input', 'toggle', 'card', 'slider', 'menu', 'tab', 'list', 'tree', 'hyperlink', 'other'].includes(value)) {
+    return value as UiElement['kind'];
+  }
+  return 'card';
+}
+
+function optionalFinite(value: unknown): number | undefined {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function finite(value: unknown): number {

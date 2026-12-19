@@ -1,6 +1,6 @@
 # Real adapter implementation and operating guide
 
-This document describes the code that now exists. It does not mark unexecuted provider or Windows paths as validated.
+This document describes the current source and the checks that have actually run. Mocked provider/native tests and cross-compilation are not live Windows or provider validation.
 
 ## 1. Browser ↔ host transport
 
@@ -8,19 +8,19 @@ This document describes the code that now exists. It does not mark unexecuted pr
 
 | Channel | Delivery | Payload | Backpressure |
 | --- | --- | --- | --- |
-| `skydive-control-v1` | Ordered, reliable | Signaling-follow-up control, transcripts, approvals, metrics, clock sync | Control channel must be open |
+| `skydive-control-v1` | Ordered, reliable | Signaling follow-up, transcripts, approvals, metrics, clock sync | Control channel must be open |
 | `skydive-frame-v1` | Unordered, `maxRetransmits: 0` | `SKF1` binary header + JPEG | One encode in flight; 2 MiB browser send threshold; drop counters |
 | `skydive-audio-v1` | Ordered, reliable | Mono 16 kHz PCM16 `ArrayBuffer` | 512 KiB browser threshold and 1 MB Deepgram threshold; drop counters |
 
 - The signaling WebSocket requires protocol version 1 and the host pairing code. Live mode requires at least 16 pairing-code characters. Dry-run can intentionally remain open for local transport tests.
 - One browser peer is accepted at a time. Runtime start/stop operations are serialized, and peer shutdown waits for runtime cleanup.
-- Browser offers and host answers use trickle ICE. `AGENT_ICE_SERVERS` is a JSON array of `RTCIceServer` objects. Same-machine tests can use `[]`; the sandbox integration run needed STUN because it gathered no host candidates.
+- Browser offers and host answers use trickle ICE. `AGENT_ICE_SERVERS` is a JSON array of `RTCIceServer` objects. Same-machine tests can use `[]`; the sandbox integration run needed STUN because it gathered no usable host candidates.
 - Clock-sync messages estimate host/client offset and RTT. Frame timestamps are corrected onto the host clock before transport-age and stimulus-latency calculations.
-- Live startup requires a nonzero real capture size and a successful native helper `ping`. It does not require the browser console's own foreground snapshot. Live frames are held and spatial input is disabled until a stable snapshot of the actual target window arrives; missing, incomplete, or failing snapshots fail closed. Dry-run connect-only mode instead injects an explicitly labeled synthetic static frame so typed transport commands can be tested.
+- Live startup requires a nonzero real capture size and a successful native helper `ping`. Live frames and spatial input are held until a complete native snapshot of the actual target window arrives; missing, incomplete, or failing snapshots fail closed. Dry-run connect-only mode injects an explicitly labeled synthetic static frame.
 
 ### Frame format
 
-`src/shared/realProtocol.ts` defines a 28-byte little-endian `SKF1` header: magic, frame id, float64 capture timestamp, width, height, JPEG length, quality, and reserved bits. Packets are capped at 8 MiB and inconsistent lengths/magic are rejected. The browser draws the shared track to a canvas capped at 1280 pixels wide, encodes JPEG quality 0.72, and schedules capture at 30 FPS. Scheduling at 30 FPS does not prove 30 encoded/sent frames per second; use the captured/encoded/dropped counters.
+`src/shared/realProtocol.ts` defines a 28-byte little-endian `SKF1` header: magic, frame id, float64 capture timestamp, width, height, JPEG length, quality, and reserved bits. Packets are capped at 8 MiB and inconsistent lengths/magic are rejected. The browser targets a **448-pixel short edge**, also caps width at 1280 pixels, encodes JPEG quality 0.72, and schedules capture at 30 FPS. Extreme aspect ratios and the width cap can reduce the short edge further. Scheduling at 30 FPS does not prove 30 encoded/sent frames per second; use the captured/encoded/dropped counters. The 448-pixel provider downscale has not been measured on physical hardware.
 
 ### Audio format
 
@@ -33,26 +33,42 @@ Audio is not treated like disposable video during normal operation, but bounded 
 `agent/AgentRuntime.ts` owns the real adapters and bridges them to `SkyDiveEngine`:
 
 - Browser JPEG packets become `ScreenFrame.media` and enter latest-only ingestion.
-- Deepgram transcript updates enter the bounded listen queue as cumulative interim/final intent revisions.
-- Typed instructions use the same final-intent path as a fallback/test input.
+- Deepgram transcript updates enter the bounded listen queue as cumulative interim/final intent revisions. Interim updates prewarm local ranking and the provider connection but never execute or open a provider inference stream.
+- Typed instructions use the same final-intent path as a fallback/test input. Each accepted final STT/typed utterance receives a distinct runtime identity; repeated identities are ignored by the engine, while a new identity with identical text creates a new intent epoch.
 - Gemini emits only schema-valid, complete JSON commands; deltas are never executable.
 - The executor receives complete commands independently of overall model-stream completion.
-- Metrics include received/dropped packets, frame transport samples, provider token usage, and engine counters.
+- A conservative local router can dispatch a unique high-confidence direct label click through the same engine/native fences. Local attempts are scoped to intent + semantic frame: pending/successful/duplicate attempts suppress duplicate provider work for that frame, failed/dropped attempts wake one provider fallback, and a fresh semantic frame can make a new local decision.
+- Metrics include received/dropped packets, frame transport samples, provider request/route/token timing, local-route diagnostics, and engine counters. `streamCompletedAt` is set only after successful EOF and command parsing; aborts, malformed streams, and early consumer termination cancel the response body and leave it unset.
 
 **Synchronization limitation:** browser pixels and Windows UI Automation snapshots are separate producers. The host currently attaches the latest native snapshot (polled every 500 ms) to the latest browser packet; they are not an atomic, timestamp-matched pair. The final native hash fence prevents many stale clicks, but model pixels and accessibility context can still be from different instants. Timestamped/keyed native capture or a host-owned synchronized capture path is required before strong production claims.
 
 ## 3. Gemini adapter
 
-`agent/GeminiModelAdapter.ts` calls:
+### Endpoints and authentication
+
+AI Studio uses:
 
 ```text
 POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 x-goog-api-key: <server-side key>
 ```
 
-The request contains a stable system prompt, JSON instruction/target context, and base64 `inlineData` JPEG. For every app, live targets are exact `id`/`label`/`kind` entries intersected with `AGENT_ALLOWED_TARGETS`—the same allowlist enforced by the executor—and filtered for enabled state and positive bounds. This intentionally preserves allowlisted controls that UIA reports as generic `card`; disabled controls, unallowlisted layout panes, zero-area elements, and normalized bounds are omitted. Adapter-only scenes without a live allowlist retain the `button`/`toggle` capability filter. UI Automation remains authoritative for target resolution and coordinates. The adapter supports an existing `cachedContent` resource; it does not create or refresh caches. Fetch receives the engine `AbortSignal`, so superseded inference cancels the HTTP request.
+Standard Vertex uses an OAuth bearer token and a publisher-model path:
 
-Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking defaults are exact-model gated rather than blindly applying `MINIMAL` to every 3.x model:
+```text
+POST /v1/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse
+authorization: Bearer <access-token>
+```
+
+The configuration recognizes the documented global `aiplatform.googleapis.com`, US/EU `aiplatform.us.rep.googleapis.com` / `aiplatform.eu.rep.googleapis.com`, and standard `REGION-aiplatform.googleapis.com` hosts. It derives the location from the host when possible. `us-aiplatform.googleapis.com` and `eu-aiplatform.googleapis.com` are not accepted as substitutes for the `.rep.` multi-region forms. AI Studio regional hostnames are not guessed; use an explicit verified `GEMINI_BASE_URL` for a regional/provider endpoint. Express mode is distinct from standard project/location Vertex authentication.
+
+Priority PayGo is opt-in. When enabled, the adapter sends `X-Vertex-AI-LLM-Shared-Request-Type: priority` and, for priority-only mode, `X-Vertex-AI-LLM-Request-Type: shared`, only to recognized official Vertex origins. HTTP/2 header names are normalized to lowercase. Mocked URL/header tests do not prove OAuth credentials, model/region eligibility, Priority capacity, or tail-latency benefit.
+
+### Adaptive media, thinking, and output budget
+
+`GEMINI_MEDIA_MODE` supports `auto` (default), `always`, and `never`. Auto keeps a populated, non-sparse accessibility scene text-only; sparse scenes, generic visual/spatial cues, or a single `need_vision` fallback can attach the downscaled JPEG. `need_vision` retries at most once, only when no executable command was emitted, media exists, and mode is not `never`.
+
+When an image is attached, Gemini 3 defaults to `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking defaults are exact-model gated rather than blindly applying `MINIMAL` to every 3.x model:
 
 | Gemini 3 model IDs | Automatic `thinkingLevel` |
 | --- | --- |
@@ -60,15 +76,21 @@ Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RE
 | `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-3-pro-preview` | `LOW` |
 | Unlisted/future aliases | No automatic thinking field; configure an override only after checking that model's documentation |
 
-`GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` override these defaults. The thinking-level override is accepted only for Gemini 3.x models and rejected for other families. `thinkingBudget` remains available for older models, is never sent for Gemini 3, and is never combined with `thinkingLevel`. The global media field/enums and thinking field/enums were checked against Google's [GenerateContent OpenAPI schema](https://aistudio.google.com/api-reference/generate-content.openapi.json); model support comes from the official [thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true) and [media-resolution guide](https://aistudio.google.com/docs/media-resolution?generate-content=true).
+`GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` override these defaults. The thinking-level override is accepted only for Gemini 3.x models and rejected for other families. `thinkingBudget` remains available for older models, is never sent for Gemini 3, and is never combined with `thinkingLevel`. `includeThoughts: false` suppresses summaries, not necessarily raw thinking; MINIMAL does not prove `thoughtsTokenCount == 0`.
 
-The incremental parser handles arbitrary SSE/chunk boundaries and fragmented/pretty JSON objects. It emits a command only after a complete object parses and passes schema checks. Spatial commands are forcibly frame-sensitive even if model output says otherwise. Usage metadata is forwarded when supplied.
+Exact `gemini-3.5-flash-lite` (optional `models/` prefix removed, case-insensitive) defaults to **48** output tokens and has a hard maximum of **64**. Other models retain **512** default/maximum. Unset or blank `GEMINI_MAX_OUTPUT_TOKENS` defers to the adapter; set values are parsed in the range 1..512 and then checked against the model-specific cap. `GEMINI_ELEMENT_LIMIT` accepts 40..60 and defaults to 50.
 
-The live prompt offers only `click`, `wait`, and `snapshot`-equivalent `screenshot` actions. Other parsed contract types are rejected by the native executor. Screen text and pixels are treated as untrusted data, not instructions. Prompt filtering is not a security boundary; allowlists and native validation remain authoritative.
+### Compact prompt and execution boundary
 
-After an executor acknowledges a click, the engine records its target for that intent revision. A fresh-UI inference that requests the same target again is dropped and counted as `commandsDuplicate`; different targets remain available for multi-step tasks, failed clicks are not remembered, and a revised intent rearms the target. This intentionally means an intentional same-target repeat requires a new finalized intent. UI-triggered inference itself is not globally disabled.
+Live native snapshots carry a per-frame compact ID and the original UIA identity. The trusted TypeScript mapping filters/ranks the native elements and serializes at most the configured number of `compactId|kind|label` lines. Live compact prompts omit raw coordinates, center points, bounds, and native IDs. Legacy/adapter-only scenes without compact IDs can still serialize their exact legacy IDs. The instruction, intent/UI revisions, target counts, and foreground title are included as context; the title is not an app-specific routing/filter key, but it and all labels/transcripts can be sensitive and are not redacted.
 
-**Validation:** deterministic mocked request-body/SSE/media/parser tests and virtual repeat/multi-step regressions pass. No live Gemini request was made because no credential was supplied. LOW resolution and MINIMAL/LOW thinking still require on-PC provider-acceptance, task-quality, wrong-click, and latency validation. Browser dry-run evidence is saved separately in `benchmarks/smoke-typed.json` and `benchmarks/smoke-capture.json`; it does not exercise Gemini.
+The prompt allowlist intersection uses original UIA identities, never compact IDs. Enabled state, positive bounds, offscreen state, and generic interactive control-type/pattern metadata are checked. Real structural/noninteractive metadata fails closed; the legacy generic-`card` fallback is limited to scenes without real UIA metadata and an exact allowlist. Overlap deduplication does not collapse empty-label controls or distinct allowlisted interactive identities. UI Automation remains authoritative for target resolution and coordinates.
+
+The incremental parser handles arbitrary SSE/chunk boundaries and fragmented/pretty JSON objects. It can represent the broader universal schema for diagnostics, including coordinates and unsupported operation types, but parser acceptance is **not execution permission**. The live executor accepts only id-based `click`, `wait`, and `screenshot`; coordinate clicks, typing, keys/hotkeys, scroll, double-click, right-click, and shell actions fail closed. Model JSON cannot inject trusted route/request/origin metadata or opt spatial actions out of fencing.
+
+After an executor acknowledges a click, the engine records its target for that intent revision. A repeated target is dropped and counted as `commandsDuplicate`; different targets remain available for multi-step plans, failed clicks are not remembered, and a new final utterance identity rearms the target. Default live policy suppresses UI-only provider replanning after completion, while a fresh semantic frame can still make a local routing decision.
+
+**Validation:** deterministic mocked request-body/SSE/media/parser/Vertex/config tests and virtual routing/repeat/multi-step/queue-drop regressions pass. Early consumer termination is tested to cancel the response body and omit `streamCompletedAt`; candidate caches require both UI version and semantic hash. No new live Gemini request was made in this continuation. LOW resolution, MINIMAL/LOW thinking, compact routing, Vertex, and Priority still require on-PC provider-acceptance, task-quality, wrong-click, token, and latency validation.
 
 ## 4. Deepgram adapter
 
@@ -81,26 +103,29 @@ Utterance state is deliberately conservative:
 - `speech_final` or `UtteranceEnd` can emit only accumulated provider-final segments as final intent.
 - Interim-only speech followed by `UtteranceEnd` does not become executable.
 - Accepted final utterances reset state; duplicate endpoint notifications and prior-utterance text do not leak into the next command.
+- When result `start`/`channel_index` metadata is available, repeated final segment identities are rejected without appending twice. A repeated segment carrying a new `speech_final` flag can flush the existing accumulation once. Identical text at a new stream position remains a distinct intentional utterance; untimed messages retain the conservative legacy text/time fallback.
+- The runtime assigns a distinct final utterance ID to each accepted STT final callback. The engine suppresses repeated IDs across the session, so identical repeated commands can receive new intent epochs without readmitting duplicate notifications.
 
-**Validation:** mocked protocol tests cover interim edits, final segments, duplicate `UtteranceEnd`, utterance reset, and interim-only endpointing. Audio quality, endpoint latency, real barge-in, and provider behavior remain unmeasured.
+**Validation:** mocked protocol tests cover interim edits, final segments, duplicate `UtteranceEnd`, utterance reset, interim-only endpointing, timed segment retries, repeated segment flags, and identical text at distinct stream positions. Audio quality, endpoint latency, real barge-in, and provider behavior remain unmeasured.
 
 ## 5. Windows native executor
 
-`agent/Executors.ts` spawns `WINDOWS_AGENT_PATH` with `--allowed-targets <JSON>`. It maps bounded JSON-lines snapshots into engine scenes and sends click requests containing the exact target id and expected semantic hash.
+`agent/Executors.ts` spawns `WINDOWS_AGENT_PATH` with `--allowed-targets <JSON>`. It maps bounded JSON-lines snapshots into engine scenes and sends click requests containing the exact original target id, expected semantic hash, and string `compactId` when available.
 
-The Node side checks unique target identity, allowlist, UI version/hash, and intent epoch. Approval is an await, so it fences again afterward. Native timeout/process/buffer failures permanently disable that transport until runtime restart; an old process cannot be confused with a new session.
+The Node side checks unique target identity, original-UIA allowlist membership, UI version/hash, and intent epoch. `execute()` repeats schema/target validation rather than relying only on the engine's earlier validation call. Approval is an await, so it fences again afterward; the dry-run executor enforces the same click-only schema and unique-target boundary without OS input. Native timeout/process/buffer failures permanently disable that transport until runtime restart; an old process cannot be confused with a new session.
 
 `native/WindowsAgent` is a .NET 8 Windows helper with:
 
 - Same-user `asInvoker` manifest and Per-Monitor V2 DPI awareness.
-- Bounded foreground-window UI Automation traversal (256 elements / 2,048 visited / depth 10).
-- SHA-256 semantic hashes over window identity, element identity, enabled state, runtime ids, and physical bounds.
-- Fresh snapshot/hash comparison, duplicate/missing/disabled/offscreen rejection, foreground and bounds checks, center hit-testing, and a final pre-`SendInput` fence.
+- Bounded foreground-window UI Automation traversal (**2,048 elements / 8,192 visited / 8,192 queued / depth 12**). Truncation disables native input.
+- Generic interactive control-type/pattern filtering, qualified metadata normalization, focus/modal metadata (including bounded window-ancestor modal checks), and label/overlap deduplication that preserves distinct allowlisted interactive identities.
+- Per-snapshot compact IDs assigned after native deduplication. SHA-256 semantic hashes cover window identity, element identity/compact mapping, metadata, enabled state, runtime ids, and physical bounds.
+- Fresh snapshot/hash comparison, duplicate/missing/disabled/offscreen rejection, foreground and bounds checks, center hit-testing, compact-mapping validation, and a final pre-`SendInput` fence.
 - Virtual-desktop normalized mouse move/down/up input and explicit acknowledgement semantics.
 
 It refuses incomplete/unstable snapshots and background-window clicks. It does not implement typing, keyboard, scroll, shell execution, arbitrary coordinates, redaction, or human/input arbitration. See [`../native/WindowsAgent/README.md`](../native/WindowsAgent/README.md) for build and snapshot instructions.
 
-**Validation:** the Node contract is tested against a fake native process, including proof that stale approval sends no click request. The C# project cross-compiled and published for `win-x64` with 0 warnings/errors. It has not run on Windows; real UI Automation providers, DPI/multi-monitor behavior, and input latency are unknown.
+**Validation:** the Node contract is tested against a fake native process, including compact-ID mapping, string wire format, coordinate rejection, qualified metadata normalization, and proof that stale approval sends no click request. The C# project cross-compiled with 0 warnings/errors at the latest checkpoint. It has not run on Windows; real UI Automation providers, C#/TypeScript dedup parity, modal ancestry, DPI/multi-monitor behavior, and input latency remain unknown.
 
 ### Foreground/approval interaction
 
@@ -110,8 +135,8 @@ Focusing a same-machine browser to approve can change the foreground window and 
 
 - Provider keys remain in the host environment, not browser source. `.env` is git-ignored.
 - Pairing authenticates signaling, but the deployment still needs a trusted local/HTTPS network path. Remote capture requires a secure browser context and appropriate TURN configuration.
-- No password/notification/sensitive-region redaction exists. Use a dedicated test desktop.
-- The allowlist is the primary action boundary. Keep it minimal and inspect actual snapshot ids before live mode.
+- No password/notification/sensitive-region redaction exists. Window titles, labels, pixels, transcripts, and audio can be sensitive. Use a dedicated test desktop.
+- The original-UIA allowlist is the primary action boundary. Keep it minimal and inspect actual snapshot ids before live mode. Compact IDs are not allowlist identities.
 - Input acknowledgement does not prove task success. Durable audit logs, post-action verification, and human/input arbitration remain unimplemented.
 - Physical input cannot be made transactional with these fences alone; a simultaneous user/application change remains possible after the final check.
 
@@ -125,6 +150,6 @@ The existing paired benchmark uses scripted adapters only. A real acceptance run
 - provider request start, first token, first complete valid command, full stream, and token usage;
 - action-queue wait, validation/approval time, native snapshot/fence time, and input acknowledgement;
 - final-intent→first-action and latest-stimulus→action p50/p95/p99;
-- task success, wrong-click rate, stale-drop rate, cancellation recovery, and idle inference count.
+- task success, wrong-click rate, stale-drop rate, cancellation recovery, duplicate/drop/queue-full behavior, and idle inference count.
 
-Run representative static, changing-UI, mid-sentence barge-in, backpressure, and multi-step workloads on the target Windows hardware/network. Do not infer real p95 < 1,000 ms from `benchmarks/latest.json`.
+Run representative static, changing-UI, mid-sentence barge-in, identical-repeat, backpressure, and multi-step workloads on the target Windows hardware/network. The existing saved real summary has only four acknowledged clicks and p95 **1,723 ms**, so it fails the p95 <1,000 ms gate and does not establish task quality. Do not infer real latency or quality from `benchmarks/latest.json`, mocked prompts, microbenchmarks, or dry-run timings.

@@ -13,6 +13,9 @@ interface DeepgramResult {
   type?: string;
   is_final?: boolean;
   speech_final?: boolean;
+  /** Present on normal Deepgram result segments; used only for duplicate detection. */
+  start?: number;
+  channel_index?: number | number[];
   channel?: { alternatives?: Array<{ transcript?: string }> };
 }
 
@@ -27,6 +30,8 @@ export class DeepgramStt {
   private keepAlive: ReturnType<typeof setInterval> | null = null;
   private lastFinalAt = 0;
   private lastFinalText = '';
+  private committedSegmentIdentity = false;
+  private readonly finalSegmentIdentities = new Set<string>();
   droppedPackets = 0;
 
   onTranscript: ((update: TranscriptUpdate) => void) | null = null;
@@ -121,6 +126,22 @@ export class DeepgramStt {
     if (!transcript) return;
 
     if (message.is_final) {
+      const segmentIdentity = this.segmentIdentity(message);
+      if (segmentIdentity && this.finalSegmentIdentities.has(segmentIdentity)) {
+        // Some providers repeat a segment when its speech_final flag changes.
+        // Flush the existing accumulation once; never append the segment again.
+        if (message.speech_final && this.committedText.trim()) this.emitFinal();
+        return;
+      }
+      if (segmentIdentity) {
+        this.finalSegmentIdentities.add(segmentIdentity);
+        while (this.finalSegmentIdentities.size > 1024) {
+          const oldest = this.finalSegmentIdentities.values().next().value;
+          if (oldest === undefined) break;
+          this.finalSegmentIdentities.delete(oldest);
+        }
+        this.committedSegmentIdentity = true;
+      }
       this.committedText = `${this.committedText} ${transcript}`.trim();
       this.interimText = '';
       if (message.speech_final) this.emitFinal();
@@ -131,15 +152,28 @@ export class DeepgramStt {
     }
   }
 
+  private segmentIdentity(message: DeepgramResult): string | null {
+    // Start times are stream-relative and distinguish two intentional utterances
+    // with identical text. Without timing metadata, retain the conservative
+    // legacy text/time fallback below rather than guessing an identity.
+    if (typeof message.start !== 'number' || !Number.isFinite(message.start)) return null;
+    const channel = Array.isArray(message.channel_index)
+      ? message.channel_index.join(',')
+      : message.channel_index ?? 0;
+    return `${channel}:${message.start}`;
+  }
+
   private emitFinal(): void {
     // UtteranceEnd is not permission to execute an interim hypothesis. Only
     // provider-final segments accumulated in committedText can cross this boundary.
     const text = this.committedText.trim();
+    const hasSegmentIdentity = this.committedSegmentIdentity;
     this.committedText = '';
     this.interimText = '';
+    this.committedSegmentIdentity = false;
     if (!text) return;
     const now = Date.now();
-    if (text === this.lastFinalText && now - this.lastFinalAt < 750) return;
+    if (!hasSegmentIdentity && text === this.lastFinalText && now - this.lastFinalAt < 750) return;
     this.lastFinalText = text;
     this.lastFinalAt = now;
     this.onTranscript?.({ text, final: true });

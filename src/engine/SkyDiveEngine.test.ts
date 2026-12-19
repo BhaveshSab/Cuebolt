@@ -194,7 +194,14 @@ test('duplicate clicks are suppressed per intent without blocking multi-step or 
       executed.push(command);
     },
   };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  const engine = new SkyDiveEngine({
+    model,
+    executor,
+    minInferenceIntervalMs: 0,
+    // This legacy case explicitly exercises the virtual replanning mode. The
+    // default live policy is covered by the strict post-action regression below.
+    allowPostActionUiInference: true,
+  });
   const pushUi = (version: number) => {
     frame = { ...frame, frameId: version, capturedAt: Date.now(), uiVersion: version, semanticHash: `hash-${version}` };
     engine.pushFrame(frame);
@@ -291,7 +298,12 @@ test('the scripted multi-step demo still reaches verified success', async () => 
       if (command.type === 'click') clicks.push(command.target!);
     },
   };
-  engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: fastConfig.minInferenceIntervalMs });
+  engine = new SkyDiveEngine({
+    model,
+    executor,
+    minInferenceIntervalMs: fastConfig.minInferenceIntervalMs,
+    allowPostActionUiInference: true,
+  });
   try {
     engine.start();
     engine.pushFrame(world.tick());

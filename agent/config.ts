@@ -1,6 +1,12 @@
 import 'dotenv/config';
 import { existsSync } from 'node:fs';
-import type { GeminiMediaResolution, GeminiThinkingLevel } from './GeminiModelAdapter';
+import {
+  isOfficialVertexHostname,
+  type GeminiMediaMode,
+  type GeminiMediaResolution,
+  type GeminiThinkingLevel,
+  type GeminiTransportMode,
+} from './GeminiModelAdapter';
 
 const THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'];
 const MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = [
@@ -9,6 +15,8 @@ const MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = [
   'MEDIA_RESOLUTION_MEDIUM',
   'MEDIA_RESOLUTION_HIGH',
 ];
+const MEDIA_MODES: readonly GeminiMediaMode[] = ['auto', 'always', 'never'];
+const TRANSPORT_MODES: readonly GeminiTransportMode[] = ['http2', 'fetch'];
 
 function bool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
@@ -27,6 +35,42 @@ function enumValue<T extends string>(value: string | undefined, allowed: readonl
   return normalized as T;
 }
 
+function lowerEnumValue<T extends string>(value: string | undefined, allowed: readonly T[], name: string, fallback: T): T {
+  const normalized = (value?.trim() || fallback).toLowerCase() as T;
+  if (!allowed.includes(normalized)) throw new Error(`${name} must be one of: ${allowed.join(', ')}`);
+  return normalized;
+}
+
+function boundedInteger(value: string | undefined, fallback: number, minimum: number, maximum: number, name: string): number {
+  if (value === undefined || !value.trim()) return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new Error(`${name} must be an integer from ${minimum} to ${maximum}`);
+  }
+  return parsed;
+}
+
+function geminiBaseUrl(): string {
+  const explicit = process.env.GEMINI_BASE_URL?.trim();
+  if (explicit) return explicit.replace(/\/$/, '');
+  const region = (process.env.GEMINI_VERTEX_LOCATION ?? process.env.GEMINI_REGION ?? 'global').trim().toLowerCase();
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(region)) {
+    throw new Error('Gemini region/location must be a valid lowercase region id');
+  }
+  if (process.env.GEMINI_VERTEX_PROJECT?.trim()) {
+    if (region === 'global') return 'https://aiplatform.googleapis.com';
+    if (region === 'us' || region === 'eu') return `https://aiplatform.${region}.rep.googleapis.com`;
+    // Standard Vertex regional endpoints use REGION-aiplatform.googleapis.com.
+    return `https://${region}-aiplatform.googleapis.com`;
+  }
+  // No official AI Studio regional hostname was established for this adapter.
+  // Do not invent one; an explicit base URL is required for a regional provider.
+  if (region !== 'global') {
+    throw new Error('GEMINI_REGION is only supported as global for AI Studio; use GEMINI_BASE_URL for an explicit regional/provider endpoint');
+  }
+  return 'https://generativelanguage.googleapis.com';
+}
+
 export interface AgentConfig {
   host: string;
   port: number;
@@ -41,6 +85,16 @@ export interface AgentConfig {
     thinkingBudget?: number;
     thinkingLevel?: GeminiThinkingLevel;
     mediaResolution?: GeminiMediaResolution;
+    mediaMode?: GeminiMediaMode;
+    maxOutputTokens?: number;
+    elementLimit?: number;
+    transport?: GeminiTransportMode;
+    priorityPayGo?: boolean;
+    priorityOnly?: boolean;
+    accessToken?: string;
+    vertexProject?: string;
+    vertexLocation?: string;
+    logPrompts?: boolean;
     baseUrl: string;
   };
   deepgram: {
@@ -89,14 +143,26 @@ export function loadConfig(): AgentConfig {
     iceServers: iceServers(),
     gemini: {
       apiKey: process.env.GEMINI_API_KEY ?? '',
-      model: process.env.GEMINI_MODEL ?? '',
+      model: process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite',
       cachedContent: process.env.GEMINI_CACHE_NAME || undefined,
       thinkingBudget: process.env.GEMINI_THINKING_BUDGET === undefined
         ? undefined
         : number(process.env.GEMINI_THINKING_BUDGET, 0),
       thinkingLevel: enumValue(process.env.GEMINI_THINKING_LEVEL, THINKING_LEVELS, 'GEMINI_THINKING_LEVEL'),
       mediaResolution: enumValue(process.env.GEMINI_MEDIA_RESOLUTION, MEDIA_RESOLUTIONS, 'GEMINI_MEDIA_RESOLUTION'),
-      baseUrl: (process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com').replace(/\/$/, ''),
+      mediaMode: lowerEnumValue(process.env.GEMINI_MEDIA_MODE, MEDIA_MODES, 'GEMINI_MEDIA_MODE', 'auto'),
+      maxOutputTokens: process.env.GEMINI_MAX_OUTPUT_TOKENS === undefined || !process.env.GEMINI_MAX_OUTPUT_TOKENS.trim()
+        ? undefined
+        : boundedInteger(process.env.GEMINI_MAX_OUTPUT_TOKENS, 48, 1, 512, 'GEMINI_MAX_OUTPUT_TOKENS'),
+      elementLimit: boundedInteger(process.env.GEMINI_ELEMENT_LIMIT, 50, 40, 60, 'GEMINI_ELEMENT_LIMIT'),
+      transport: lowerEnumValue(process.env.GEMINI_TRANSPORT, TRANSPORT_MODES, 'GEMINI_TRANSPORT', 'http2'),
+      priorityPayGo: bool(process.env.GEMINI_PRIORITY_PAYGO, false),
+      priorityOnly: bool(process.env.GEMINI_PRIORITY_ONLY, false),
+      accessToken: process.env.GEMINI_VERTEX_ACCESS_TOKEN || undefined,
+      vertexProject: process.env.GEMINI_VERTEX_PROJECT?.trim() || undefined,
+      vertexLocation: (process.env.GEMINI_VERTEX_LOCATION ?? process.env.GEMINI_REGION)?.trim().toLowerCase() || undefined,
+      logPrompts: bool(process.env.GEMINI_LOG_PROMPTS, false),
+      baseUrl: geminiBaseUrl(),
     },
     deepgram: {
       apiKey: process.env.DEEPGRAM_API_KEY ?? '',
@@ -109,10 +175,21 @@ export function loadConfig(): AgentConfig {
   };
 }
 
+function isOfficialVertexBaseUrl(baseUrl: string): boolean {
+  try {
+    return isOfficialVertexHostname(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function validateLiveConfig(config: AgentConfig): string[] {
   const missing: string[] = [];
-  if (!config.gemini.apiKey) missing.push('GEMINI_API_KEY');
+  if (!config.gemini.apiKey && !config.gemini.accessToken) missing.push('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN');
   if (!config.gemini.model) missing.push('GEMINI_MODEL');
+  const officialVertex = isOfficialVertexBaseUrl(config.gemini.baseUrl);
+  if (officialVertex && !config.gemini.vertexProject) missing.push('GEMINI_VERTEX_PROJECT');
+  if (officialVertex && !config.gemini.accessToken) missing.push('GEMINI_VERTEX_ACCESS_TOKEN (required by the official Vertex endpoint)');
   if (!config.deepgram.apiKey) missing.push('DEEPGRAM_API_KEY');
   if (process.platform !== 'win32') missing.push('Windows host (current platform is not win32)');
   if (!config.windowsAgentPath) missing.push('WINDOWS_AGENT_PATH');

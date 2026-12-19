@@ -2,12 +2,12 @@
 
 Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce evidence, not to click “pass” regardless of the result.
 
-> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. It does **not** yet include a real same-model sequential benchmark mode or rigorous live stream-completion timestamps. It supports only allowlisted **click, wait, and screenshot** actions. If the original requirements include typing, keys, scrolling, or those missing measurements, those conditions remain **BLOCKED** until the corresponding code/tooling is added. Do not substitute the simulated benchmark.
+> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. Provider stream timing fields and mocked transport tests exist, but there is **not** a validated real same-model sequential benchmark or on-device provider/native acceptance run. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark or mocked request tests.
 
 ## 0. Safety and test setup
 
 1. Use a dedicated test desktop/user session with no private notifications, credentials, payment pages, messages, or sensitive files visible.
-2. Use a harmless target such as Calculator or a local test app. The agent can move the mouse and click.
+2. Use a dedicated local harmless test window with a clearly labeled, uniquely identifiable control and a known visible outcome. The agent can move the mouse and click only that explicitly allowlisted control.
 3. Run PowerShell, the host, and the target as the **same non-elevated user**. UI Automation does not cross users/integrity levels reliably.
 4. Keep one browser console connected at a time.
 5. Screen pixels, microphone audio, window titles, and UI labels can be sent to providers. **No redaction is implemented.**
@@ -67,13 +67,13 @@ $env:AGENT_TEST_STUN = "off"
 npm run agent:test:webrtc
 ```
 
-Expected on Windows:
+Expected when all applicable checks pass on Windows:
 
 - Build succeeds.
-- Engine: **8 passed**.
-- Adapter/runtime/native: **13 passed, 5 skipped**. The five skipped tests use a POSIX fake-helper fixture; real Windows helper checks are manual steps below.
+- Engine/routing/perception: **21 passed**.
+- Agent suite: **39 total; 32 passed and 7 skipped**. The seven skipped tests use the POSIX fake-helper fixture; real Windows helper checks are the manual steps below. Record actual counts rather than assuming them.
 - Local Node WebRTC: **1 passed** when host ICE candidates work.
-- Total across those commands: **22 passed, 5 skipped**, not the Linux sandbox’s 27/27.
+- Total across those commands: **57 passed, 7 skipped** if every applicable test passes. The latest Linux checkpoint instead ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC) with default STUN.
 
 If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
 
@@ -163,7 +163,7 @@ The capture smoke uses Chromium **fake devices**. It does not replace the physic
 
 ## 5. Test the real Windows helper and a harmless native click
 
-Open Calculator or another simple harmless app and keep it in the foreground. In PowerShell:
+Open the dedicated harmless test window and keep it in the foreground. In PowerShell:
 
 ```powershell
 $exe = "C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe"
@@ -185,8 +185,8 @@ Inspect the JSON:
 - `ok` must be `true`.
 - `truncated` must be `false`.
 - `foregroundWindow` must be the intended app.
-- Choose a harmless element with a **unique** `id`. IDs are exact/case-sensitive: `AutomationId`, or `name:<Name>` when no AutomationId exists.
-- Avoid IDs containing commas/newlines and ambiguous duplicate IDs.
+- Choose a harmless interactive element with a **unique** original `id`. IDs are exact/case-sensitive: `AutomationId`, or `name:<Name>` when no AutomationId exists. Inspect `controlType`/`controlPatterns`; real structural or noninteractive metadata fails closed.
+- Record its per-snapshot `compactId` separately. It is only a local mapping, never an allowlist identity. Avoid IDs containing commas/newlines and ambiguous duplicate IDs.
 
 If `truncated` is `true`, **stop**. The current helper disables input for that window; choose a simpler test window or fix the traversal rather than bypassing the fence.
 
@@ -194,9 +194,10 @@ Set the exact unique ID and hash from that same snapshot:
 
 ```powershell
 $targetId = 'PASTE_EXACT_UNIQUE_ID'
+$compactId = 'PASTE_POSITIVE_INTEGER_COMPACT_ID'
 $expectedHash = 'PASTE_64_LOWERCASE_HEX_CHARACTERS'
-if ([string]::IsNullOrWhiteSpace($targetId) -or $targetId.StartsWith('PASTE_') -or $expectedHash -cnotmatch '^[a-f0-9]{64}$') {
-  throw 'Set the real targetId and semanticHash from the snapshot first'
+if ([string]::IsNullOrWhiteSpace($targetId) -or $targetId.StartsWith('PASTE_') -or $compactId -notmatch '^[1-9][0-9]*$' -or $expectedHash -cnotmatch '^[a-f0-9]{64}$') {
+  throw 'Set the real targetId, compactId, and semanticHash from the same snapshot first'
 }
 $allowed = ConvertTo-Json -InputObject @($targetId) -Compress
 ```
@@ -209,6 +210,7 @@ $request = @{
   id = '2'
   type = 'click'
   targetId = $targetId
+  compactId = [string]$compactId
   expectedHash = $zeroHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
@@ -222,6 +224,7 @@ $request = @{
   id = '3'
   type = 'click'
   targetId = 'definitely-not-allowlisted'
+  compactId = [string]$compactId
   expectedHash = $expectedHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
@@ -230,13 +233,14 @@ $request | & $exe --allowed-targets $allowed |
 
 If either no-input gate fails, **stop**. Do not proceed to a valid click.
 
-**Real-input gate — manually authorized harmless click.** This direct helper request bypasses browser approval; you are manually authorizing this one action. Keep the dedicated harmless target foregrounded and expect the exact visible result (for example, Calculator displays `1`). Run only after both no-input gates pass:
+**Real-input gate — manually authorized harmless click.** This direct helper request bypasses browser approval; you are manually authorizing this one action. Keep the dedicated harmless target foregrounded and expect the exact visible result you documented for that control. Run only after both no-input gates pass:
 
 ```powershell
 $request = @{
   id = '4'
   type = 'click'
   targetId = $targetId
+  compactId = [string]$compactId
   expectedHash = $expectedHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
@@ -272,8 +276,10 @@ AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
 AGENT_REQUIRE_APPROVAL=true
 ```
 
-- `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the Gemini prompt and native executor. Include the exact UI Automation ID of each control you intend to allow in any app. A control reported as generic `card` remains prompt-eligible only when explicitly allowlisted; disabled and unallowlisted panes remain excluded.
-- For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
+- `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the Gemini prompt and native executor. Include the exact original UI Automation ID of each control you intend to allow in any app. Compact prompt IDs are mapped back to these identities by the trusted host and are never allowlist entries themselves. Disabled, offscreen, zero-area, unallowlisted, and real structural/noninteractive elements remain excluded; do not assume that allowlisting makes every generic `card` eligible.
+- For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media when an image is attached and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
+- Exact `gemini-3.5-flash-lite` defaults to 48 output tokens and is capped at 64; other models retain 512. Leave `GEMINI_MAX_OUTPUT_TOKENS` unset/blank to defer to the adapter. `GEMINI_ELEMENT_LIMIT` defaults to 50 and accepts 40–60. Dense UIA scenes can remain text-only; sparse/visual/need_vision routes use the downscaled image.
+- Standard Vertex uses `GEMINI_VERTEX_PROJECT`, `GEMINI_VERTEX_LOCATION`, and `GEMINI_VERTEX_ACCESS_TOKEN`, with global, US/EU `.rep.`, or standard `REGION-aiplatform.googleapis.com` hosts. Priority PayGo is opt-in and official-Vertex-only. Mocked URL/header tests do not prove credentials, model/region support, or Priority capacity.
 - LOW media and MINIMAL/LOW thinking are latency/quality trade-offs, not guaranteed improvements. If target selection or task success regresses, raise `GEMINI_MEDIA_RESOLUTION` and/or `GEMINI_THINKING_LEVEL` and rerun the same workload.
 - Use `win-arm64` in the helper path on ARM64.
 - `AGENT_ICE_SERVERS=[]` is for same-machine use only. Remote consoles need HTTPS and appropriate STUN/TURN configuration.
@@ -302,24 +308,24 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 
 | Test | Procedure | Pass evidence |
 | --- | --- | --- |
-| Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact target command, such as “Click the One button.” | Correct interim/final transcript; complete command for the exact ID; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
-| Gemini 3 LOW/thinking quality | Run the same representative harmless tasks with the automatic LOW media and model-gated thinking settings. Inspect provider errors and export token usage. Raise resolution/thinking with the environment overrides if quality regresses, then repeat. | No schema/thinking/media HTTP 400; exact target IDs are selected; record task success and wrong clicks. Request-body tests alone are not a pass. |
-| Duplicate-click suppression | Issue one finalized harmless command and let its click change the UI through v2/v3. Include a legitimate different-target next step, then a revised intent if same-target reuse is required. | The acknowledged target is not physically clicked again under the same intent; any repeated model command increments `commandsDuplicate`; a different next-step target still works; a revised intent rearms it. Any unintended physical repeat fails. |
+| Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact labeled target command. | Correct interim/final transcript; complete command for the exact compact ID; trusted mapping to the original allowlisted UIA identity; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
+| Gemini 3 LOW/thinking quality | Run the same representative harmless tasks with the automatic LOW media and model-gated thinking settings. Inspect provider errors and export token usage. Raise resolution/thinking with the environment overrides if quality regresses, then repeat. | No schema/thinking/media HTTP 400; exact compact IDs map to the intended original identities; record task success and wrong clicks. Request-body tests alone are not a pass. |
+| Duplicate-click suppression | Issue one finalized harmless command and let its click change the UI through v2/v3. Include a legitimate different-target next step, then a distinct final utterance if same-text/same-target reuse is required. | The acknowledged target is not physically clicked again under the same intent; any repeated model command increments `commandsDuplicate`; a different next-step target still works; a distinct final utterance ID rearms it. Repeated provider IDs/segments remain suppressed. Any unintended physical repeat fails. |
 | Concurrent loops | Watch capture counters during inference/execution and repeat while speaking and changing the harmless UI. | Capture continues during model/action work; events show independent frame/intent/infer/execute activity; exports contain raw timings. |
 | 30 FPS vs ~2 FPS | Export at start/end of a timed 30-second changing-UI workload. | Calculate encoded FPS from counter delta/time and inference starts delta/time. Report actual FPS; inference starts must not exceed the 500 ms minimum-interval policy. Idle inference is not expected to run continuously at 2 FPS. |
 | Latest-frame backpressure | During a slow model response, continually change the harmless UI. | `framesCoalesced` increases, newest UI version is used, old work is cancelled/fenced, and no stale action is acknowledged. |
 | Stale-coordinate rejection | After a command is generated but before execution/approval, move, resize, hide, or switch the target. | Stale/drop event increments and no visible click occurs. The zero-hash native test above must also pass. |
-| Mid-sentence barge-in | Allowlist two harmless buttons. Start “Click One,” then interrupt before endpoint with “Actually click Two.” Repeat at least 10 times. | Old inference/intent epoch is cancelled; only the final target is acted on. Any old-target click is a failure. |
+| Mid-sentence barge-in | Allowlist two harmless, distinctly labeled controls. Start the first labeled command, then interrupt before endpoint with the second. Repeat at least 10 times. | Old inference/intent epoch is cancelled; only the final target is acted on. Any old-target click is a failure. |
 | Idle inference control | Leave the target static and the room quiet for 60 seconds after an action. Export before/after. | `inferencesStarted` and Gemini token usage do not increase. Capture may continue; background noise that creates real intent must be reported. |
-| Complete streamed commands | Inspect command/action events and provider errors; retain automated fragmented-JSON tests. | Only complete schema-valid commands execute. **BLOCKED for rigorous live proof of execution before full-stream completion** until stream-done timestamps are instrumented. |
+| Complete streamed commands | Inspect command/action events, provider request `streamCompletedAt`, and provider errors; retain automated fragmented-JSON and early-cancellation tests. | Only complete schema-valid commands execute. `streamCompletedAt` means successful EOF/parser completion only; aborts/errors/early termination leave it unset and cancel the body. **Live proof remains BLOCKED** until a real provider run verifies command/action timestamps against exported successful-stream completion timestamps. |
 | Approval and rejection | With approval enabled, reject once; then change the UI before approving another. | Rejection causes no input; changed UI causes a stale drop. Successful approval requires a stable target/foreground setup. |
 | Disconnect/startup race | Disconnect immediately after Share/Connect during provider/native initialization; reconnect. Repeat 10 times. | Capture stops, runtime stops, no action occurs after disconnect, and reconnection works. |
 | DPI and monitors | Repeat successful and stale tests at different display scaling and on each available monitor. | Record scaling/monitor/coordinates and visible outcome. Any wrong click fails this test. |
-| Action coverage | Check the commands you need against the implementation. | Only allowlisted click/wait/screenshot exist. Typing/key/scroll requirements are **BLOCKED** until implemented. |
+| Action coverage | Check the commands you need against the implementation. | Only allowlisted id-based click/wait/screenshot execute. Typing/key/hotkey/scroll/double-click/right-click/coordinate requirements are **BLOCKED** and fail closed at execution. |
 
 ## 8. Measure real concurrent latency
 
-**Retention and timing definitions:** diagnostics are bounded snapshots, not a durable audit log. They retain the last **80 browser events, 256 frame-transport samples, 256 action timings, and 128 engine latency samples**; older samples are overwritten. Export after every trial and at least every 200 actions in a long trial so overlapping exports can be deduplicated without losing earlier actions. Use only the final export for cumulative counters.
+**Retention and timing definitions:** diagnostics are bounded snapshots, not a durable audit log. They retain the last **80 browser events, 256 frame-transport samples, 256 action timings, 256 provider-request timings, 256 local-route diagnostics, and 128 engine latency samples**; older samples are overwritten. Export after every trial and at least every 200 actions in a long trial so overlapping exports can be deduplicated without losing earlier actions. Use only the final export for cumulative counters.
 
 - `intentAt` is host receipt of the final intent/transcript, not the start of speech.
 - `commandCompletedAt` is when the complete command is parsed and fenced.
@@ -327,6 +333,8 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 - `latestStimulusToActionMs = actionAt − max(intentAt, frameAt)` for the frame/intent used by that command.
 - `frameTransportMs` is corrected browser capture timestamp to host packet receipt; it is not end-to-end latency.
 - The summarizer aggregates only `ok: true` click timings. Failed, rejected, stale, and no-action trials do not appear in those percentiles, so always report the latency sample count and manual task-success rate together to avoid survivorship bias.
+
+The existing ignored `.cache/latency-check-summary.json` is earlier evidence, not a passing baseline: four acknowledged clicks produce p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`. Its application outcomes are unlabeled. Use it as a failure to investigate, not as a substitute for the new representative runs below.
 
 1. Predeclare the metric: this project’s `finalIntentToActionMs` is **host receipt of final intent → executor acknowledgement**. Also record visible task-completion time separately if the challenge requires it.
 2. Keep model, prompt, thinking setting, target, instruction, frame workload, endpointing, DPI, and network unchanged.
@@ -379,8 +387,8 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 ## 9. Conditions that still cannot be marked passed
 
 - **Real same-model sequential baseline:** only the scripted sequential benchmark exists. A real mode must wait for the full model stream before execution and use the same live model/frame/intent/executor, with alternating concurrent/sequential order and raw results. Do not compare live concurrent results with the simulated sequential number.
-- **Rigorous live full-stream timing:** command/action timestamps now exist, but provider stream-completion timestamps are not yet exported. Add them before claiming live execution-before-stream-end proof.
-- **Typing, keyboard, scrolling, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted click/wait/screenshot are accepted.
+- **Rigorous live full-stream timing:** command/action and provider `streamCompletedAt` fields exist and are mocked-test covered. The timestamp is exported only for successful EOF/parser completion, not aborts/errors/early termination. No real provider run has validated execution-before-stream-end behavior; do not claim it from timestamps alone.
+- **Typing, keyboard, hotkeys, scrolling, double-click, right-click, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted id-based click/wait/screenshot are accepted, and diagnostic parser drafts do not change that boundary.
 - **Atomic pixels/accessibility:** browser JPEG and native UI Automation are separate producers. Record this limitation; timestamp-matched capture remains engineering work.
 - **Redaction, human/input arbitration, durable audit, and post-action task verification:** not implemented. Manual outcome labels are required for this evaluation.
 
@@ -396,7 +404,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | Smoke connection wait times out | Disconnect/close every manual Real agent tab and restart the host to clear a previous peer. Verify the pairing code and both health endpoints. The updated smoke prints the red error banner and event tail instead of hiding them. If the banner says WebRTC/control-channel timeout, test ICE/STUN next. |
 | WebRTC timeout | Same PC: use empty ICE servers and `AGENT_TEST_STUN=off`. Remote: HTTPS plus correct STUN/TURN/firewall configuration is required. |
 | Gemini error | Verify key, billing, model name/availability, region, and support for the configured `thinkingLevel`/`mediaResolution`. Unknown Gemini 3 aliases receive no automatic thinking field; thinking-level overrides are accepted only for Gemini 3.x. |
-| Repeated click | Inspect `commandsDuplicate` and the intent revision. The same acknowledged target is blocked under one finalized intent; use a revised intent for an intentional same-target repeat. Different next-step targets remain allowed. |
+| Repeated click | Inspect `commandsDuplicate`, the intent revision, and final utterance identity. The same acknowledged target is blocked under one finalized intent; use a distinct accepted final utterance for an intentional same-text/same-target repeat. Duplicate provider IDs/segments stay suppressed, and different next-step targets remain allowed. |
 | Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. |
 | Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
 | Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |

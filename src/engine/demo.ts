@@ -402,6 +402,9 @@ export class DemoController {
       model: this.model,
       executor: new DemoExecutor(this.world, this.config, () => this.pushFrame()),
       minInferenceIntervalMs: this.config.minInferenceIntervalMs,
+      // The virtual lab visualizes legacy UI-driven replanning. The trusted live
+      // runtime uses the strict post-action policy instead.
+      allowPostActionUiInference: true,
       onEvent: (event) => {
         this.events = [...this.events.slice(-99), event];
         this.notify();

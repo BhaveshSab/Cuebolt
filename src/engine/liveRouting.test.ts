@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { abortableDelay, delay } from './async';
-import { SkyDiveEngine } from './SkyDiveEngine';
+import { CueboltEngine } from './CueboltEngine';
 import type { Command, Executor, ModelAdapter, ModelInput, ScreenFrame } from './types';
 
 const waitFor = async (predicate: () => boolean, timeoutMs = 1500): Promise<void> => {
@@ -39,7 +39,7 @@ test('default live policy suppresses UI-only inference after completion and revi
     validate: () => true,
     execute: async (command) => { executed.push(command); },
   };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  const engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 0 });
   try {
     engine.start();
     engine.pushFrame(frame(1));
@@ -74,7 +74,7 @@ test('local fast-path dispatches through fences without counting a provider infe
   };
   const executed: Command[] = [];
   const executor: Executor = { validate: () => true, execute: async (command) => { executed.push(command); } };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor,
     minInferenceIntervalMs: 500,
@@ -114,7 +114,7 @@ test('a failed local attempt wakes one provider fallback without a local retry l
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { execute: async () => { executions += 1; throw new Error('simulated local input failure'); } },
     minInferenceIntervalMs: 0,
@@ -151,7 +151,7 @@ test('a synchronous local queue drop still wakes one provider fallback', async (
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     actionQueueLimit: 1,
     executor: {
@@ -197,7 +197,7 @@ test('a fresh semantic frame can dispatch the next local step without provider i
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
     minInferenceIntervalMs: 0,
@@ -236,7 +236,7 @@ test('a repeated local target is dropped on a fresh frame without provider re-en
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
     minInferenceIntervalMs: 0,
@@ -271,7 +271,7 @@ test('distinct final utterance IDs allow identical repeats while duplicate IDs s
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({ model, executor: { execute: async () => undefined }, minInferenceIntervalMs: 0 });
+  const engine = new CueboltEngine({ model, executor: { execute: async () => undefined }, minInferenceIntervalMs: 0 });
   try {
     engine.start();
     engine.pushFrame(frame(1));
@@ -302,7 +302,7 @@ test('interim transcripts prewarm but never execute or open a provider stream', 
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { execute: async () => assert.fail('interim speech executed') },
     localRouter: { resolve: () => null, prewarm: () => { routerPrewarms += 1; } },
@@ -335,7 +335,7 @@ test('stray and filler wait outputs cause zero clicks and no UI-retry loop while
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
     minInferenceIntervalMs: 0,
@@ -371,7 +371,7 @@ test('a timed wait retains UI-driven multi-step replanning', async () => {
       yield { type: 'done' };
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: { validate: () => true, execute: async (command) => { executed.push(command); } },
     minInferenceIntervalMs: 0,
@@ -420,7 +420,7 @@ test('a routine pre-execution stale drop does not fence later fresh-UI replannin
       }
     },
   };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0, allowPostActionUiInference: true });
+  const engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 0, allowPostActionUiInference: true });
   try {
     engine.start();
     engine.pushFrame(frame(1));
@@ -467,7 +467,7 @@ test('an execution fence blocks same-intent UI recovery until a new final transc
       executed.push(command);
     },
   };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  const engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 0 });
   try {
     engine.start();
     engine.pushFrame(frame(1));

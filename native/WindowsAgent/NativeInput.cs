@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 
-namespace Skydive.WindowsAgent;
+namespace Cuebolt.WindowsAgent;
 
 /// <summary>Minimal SendInput mouse injection with virtual-desktop/DPI-safe coordinates.</summary>
 internal static class NativeInput

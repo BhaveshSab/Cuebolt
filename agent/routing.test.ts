@@ -92,7 +92,7 @@ test('interim prewarm prepares candidates without emitting an action and preserv
 });
 
 test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemini', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'skydive-route-summary-'));
+  const directory = await mkdtemp(join(tmpdir(), 'cuebolt-route-summary-'));
   try {
     const click = (index: number, route: string | undefined, value: number) => ({
       commandId: `command-${index}`,
@@ -115,7 +115,7 @@ test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemin
     // Repeat one export row verbatim: deduplication must not change route counts.
     actionTimings.push({ ...actionTimings[200] });
     const payload = {
-      kind: 'skydive-diagnostics-v1',
+      kind: 'cuebolt-diagnostics-v1',
       exportedAt: new Date().toISOString(),
       mode: 'live',
       snapshot: { metrics: { actionTimings, frameTransportMs: [] } },

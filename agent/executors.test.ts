@@ -35,7 +35,7 @@ function command(target = 'deploy-button'): Command {
 
 function logFixture(t: any): string {
   chmodSync(fakePath, 0o755);
-  const directory = mkdtempSync(join(tmpdir(), 'skydive-native-test-'));
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-native-test-'));
   const log = join(directory, 'requests.jsonl');
   process.env.FAKE_NATIVE_LOG = log;
   t.after(() => {

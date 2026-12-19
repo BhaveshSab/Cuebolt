@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { abortableDelay, delay } from './async';
 import { DEFAULT_INSTRUCTION, DemoExecutor, DemoWorld, ScriptedModel, type DemoModelConfig } from './demo';
-import { SkyDiveEngine, commandStaleReason } from './SkyDiveEngine';
+import { CueboltEngine, commandStaleReason } from './CueboltEngine';
 import type { Command, Executor, IntentState, ModelAdapter, ModelInput, ScreenFrame } from './types';
 
 const fastConfig: DemoModelConfig = {
@@ -70,7 +70,7 @@ test('static frames are coalesced and model completion does not cause idle infer
     },
   };
   const executor: Executor = { execute: async () => assert.fail('no command should execute') };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 10 });
+  const engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 10 });
   const producer = setInterval(() => engine.pushFrame(world.tick()), 2);
   try {
     engine.start();
@@ -103,7 +103,7 @@ test('a semantic UI change aborts the old stream and retries against the latest 
       await abortableDelay(1000, input.signal);
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: new DemoExecutor(world, fastConfig),
     minInferenceIntervalMs: 0,
@@ -134,7 +134,7 @@ test('an interim edit cancels old inference and the final replacement gets a new
       await abortableDelay(1000, input.signal);
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor: new DemoExecutor(world, fastConfig),
     minInferenceIntervalMs: 0,
@@ -194,7 +194,7 @@ test('duplicate clicks are suppressed per intent without blocking multi-step or 
       executed.push(command);
     },
   };
-  const engine = new SkyDiveEngine({
+  const engine = new CueboltEngine({
     model,
     executor,
     minInferenceIntervalMs: 0,
@@ -267,7 +267,7 @@ test('a failed click is not remembered and a fresh-UI retry remains allowed', as
       if (attempts === 1) throw new Error('simulated input failure');
     },
   };
-  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  const engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 0 });
   try {
     engine.start();
     engine.pushFrame(frame);
@@ -289,7 +289,7 @@ test('the scripted multi-step demo still reaches verified success', async () => 
   const world = new DemoWorld();
   const model = new ScriptedModel(fastConfig);
   const clicks: string[] = [];
-  let engine: SkyDiveEngine;
+  let engine: CueboltEngine;
   const base = new DemoExecutor(world, fastConfig, () => engine.pushFrame(world.tick()));
   const executor: Executor = {
     validate: (command, frame) => base.validate(command, frame),
@@ -298,7 +298,7 @@ test('the scripted multi-step demo still reaches verified success', async () => 
       if (command.type === 'click') clicks.push(command.target!);
     },
   };
-  engine = new SkyDiveEngine({
+  engine = new CueboltEngine({
     model,
     executor,
     minInferenceIntervalMs: fastConfig.minInferenceIntervalMs,
@@ -319,7 +319,7 @@ test('the scripted multi-step demo still reaches verified success', async () => 
 
 test('the executor re-fence drops a click when the UI changes after validation', async () => {
   const world = new DemoWorld();
-  let engine: SkyDiveEngine;
+  let engine: CueboltEngine;
   let mutated = false;
   const model: ModelAdapter = {
     async *stream(input) {
@@ -346,7 +346,7 @@ test('the executor re-fence drops a click when the UI changes after validation',
       await base.execute(command);
     },
   };
-  engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  engine = new CueboltEngine({ model, executor, minInferenceIntervalMs: 0 });
   try {
     engine.start();
     engine.pushFrame(world.tick());

@@ -1,6 +1,6 @@
 // Downsamples microphone Float32 samples to mono 16 kHz signed PCM16.
 // Chunks are posted as transferable ArrayBuffers to the main thread.
-class SkydivePcmWorklet extends AudioWorkletProcessor {
+class CueboltPcmWorklet extends AudioWorkletProcessor {
   constructor() {
     super();
     this.ratio = sampleRate / 16000;
@@ -30,4 +30,4 @@ class SkydivePcmWorklet extends AudioWorkletProcessor {
   }
 }
 
-registerProcessor('skydive-pcm', SkydivePcmWorklet);
+registerProcessor('cuebolt-pcm', CueboltPcmWorklet);

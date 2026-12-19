@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { SkyDiveEngine, commandStaleReason } from '../src/engine/SkyDiveEngine';
+import { CueboltEngine, commandStaleReason } from '../src/engine/CueboltEngine';
 import type { ActionRoute, Command, EngineEvent, ModelAdapter, ScreenFrame } from '../src/engine/types';
 import type { FramePacket, HostControlMessage } from '../src/shared/realProtocol';
 import type { AgentConfig } from './config';
@@ -66,7 +66,7 @@ interface RuntimeMetrics {
 
 /** Owns real adapters and bridges WebRTC input to the existing four-loop engine. */
 export class AgentRuntime {
-  private engine: SkyDiveEngine | null = null;
+  private engine: CueboltEngine | null = null;
   private model: ModelAdapter | null = null;
   private executor: (NativeSnapshotProvider & { validate(command: Command, frame: ScreenFrame): boolean; execute(command: Command, frame: ScreenFrame): Promise<void>; close(): void }) | null = null;
   private stt: DeepgramStt | null = null;
@@ -228,7 +228,7 @@ export class AgentRuntime {
     }
 
     this.model = model;
-    this.engine = new SkyDiveEngine({
+    this.engine = new CueboltEngine({
       model,
       localRouter,
       executor: this.executor,

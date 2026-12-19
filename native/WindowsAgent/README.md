@@ -1,4 +1,4 @@
-# Skydive.WindowsAgent
+# Cuebolt.WindowsAgent
 
 Trusted same-user Windows helper for the Node agent host. It exposes a bounded JSON-lines protocol over stdin/stdout, captures the **foreground** window with UI Automation, and injects an allowlisted mouse click with `SendInput`.
 
@@ -19,14 +19,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ./native/WindowsAgent/build.
 powershell -NoProfile -ExecutionPolicy Bypass -File ./native/WindowsAgent/build.ps1 -RuntimeIdentifier win-arm64
 ```
 
-The output is framework-dependent. Keep the entire publish directory together and install the .NET 8 **Windows Desktop Runtime** (`Microsoft.WindowsDesktop.App` 8.x) on the target PC. Point `WINDOWS_AGENT_PATH` at the published `Skydive.WindowsAgent.exe`, not a copied standalone exe without its companion files.
+The output is framework-dependent. Keep the entire publish directory together and install the .NET 8 **Windows Desktop Runtime** (`Microsoft.WindowsDesktop.App` 8.x) on the target PC. Point `WINDOWS_AGENT_PATH` at the published `Cuebolt.WindowsAgent.exe`, not a copied standalone exe without its companion files.
 
 ## Inspect a snapshot before allowing input
 
 Run the published exe with an exact, case-sensitive JSON allowlist. Target ids are the element's `AutomationId`, or `name:<Name>` when no AutomationId exists. Use a harmless test window:
 
 ```powershell
-$exe = "C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe"
+$exe = "C:\cuebolt\native\WindowsAgent\publish\win-x64\Cuebolt.WindowsAgent.exe"
 '{"id":"ping-1","type":"ping"}' | & $exe --allowed-targets '["harmless-button"]'
 '{"id":"1","type":"snapshot"}' | & $exe --allowed-targets '["harmless-button"]'
 ```

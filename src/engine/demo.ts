@@ -1,5 +1,5 @@
 import { abortableDelay, delay, monotonicNow } from './async';
-import { SkyDiveEngine } from './SkyDiveEngine';
+import { CueboltEngine } from './CueboltEngine';
 import {
   AudioChunk,
   Command,
@@ -381,7 +381,7 @@ export interface DemoSnapshot {
 export class DemoController {
   private world: DemoWorld;
   private model: ScriptedModel;
-  private engine: SkyDiveEngine;
+  private engine: CueboltEngine;
   private config: DemoModelConfig;
   private frameTimer: ReturnType<typeof setInterval> | null = null;
   private timers = new Set<ReturnType<typeof setTimeout>>();
@@ -397,8 +397,8 @@ export class DemoController {
     this.engine = this.makeEngine();
   }
 
-  private makeEngine(): SkyDiveEngine {
-    return new SkyDiveEngine({
+  private makeEngine(): CueboltEngine {
+    return new CueboltEngine({
       model: this.model,
       executor: new DemoExecutor(this.world, this.config, () => this.pushFrame()),
       minInferenceIntervalMs: this.config.minInferenceIntervalMs,

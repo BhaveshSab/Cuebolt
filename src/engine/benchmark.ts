@@ -7,7 +7,7 @@ import {
   DemoWorld,
   ScriptedModel,
 } from './demo';
-import { SkyDiveEngine } from './SkyDiveEngine';
+import { CueboltEngine } from './CueboltEngine';
 import {
   Command,
   CommandDraft,
@@ -66,7 +66,7 @@ export async function runConcurrentOnce(
 ): Promise<BenchmarkRun> {
   const world = new DemoWorld();
   const model = new ScriptedModel(config);
-  let engine: SkyDiveEngine;
+  let engine: CueboltEngine;
   let producing = false;
   let firstActionAt: number | null = null;
   const pushFrame = () => {
@@ -83,7 +83,7 @@ export async function runConcurrentOnce(
     },
   };
 
-  engine = new SkyDiveEngine({
+  engine = new CueboltEngine({
     model,
     executor,
     minInferenceIntervalMs: config.minInferenceIntervalMs,

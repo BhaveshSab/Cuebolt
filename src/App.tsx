@@ -178,7 +178,7 @@ export default function App() {
       <header className="topbar">
         <a className="brand" href="#" onClick={(event) => { event.preventDefault(); setActiveTab('live'); }}>
           <BrandMark />
-          <span><strong>SKYDIVE</strong><small>COMPUTER-USE SYSTEMS LAB</small></span>
+          <span><strong>CUEBOLT</strong><small>COMPUTER-USE SYSTEMS LAB</small></span>
         </a>
         <div className="topbar-center"><span className="topbar-divider" /><span>OPERATION THEATER</span><span className="build-tag">PROTOTYPE / 0.1.0</span></div>
         <div className="topbar-right"><span className={`engine-status ${snapshot.running ? 'online' : ''}`}><i />{snapshot.running ? 'ENGINE ONLINE' : 'ENGINE PAUSED'}</span><button className="icon-button" onClick={() => void restart()} title="Restart scenario"><Icon name="refresh" size={16} /></button></div>
@@ -212,7 +212,7 @@ export default function App() {
                   <div className="panel-heading"><div><span className="eyebrow">02 / INTENT</span><h2>Voice stream</h2></div><span className={`intent-state ${intent?.final ? 'final' : 'interim'}`}><i />{intent?.final ? 'FINAL' : intent ? 'INTERIM' : 'IDLE'}</span></div>
                   <div className="audio-row"><button className="mic-button" onClick={startMicrophone} title="Use browser speech recognition"><Icon name="mic" size={19} /></button><Waveform active={snapshot.running} /><span className="audio-rate">16 kHz<br /><b>STT</b></span></div>
                   <div className="transcript-box"><span className="quote-mark">“</span><p className={!intent ? 'placeholder' : ''}>{intent?.text || 'Say or type an instruction…'}{intent && !intent.final && <i className="type-caret" />}</p><span className="transcript-meta">{intent ? `epoch #${intent.revision} · ${intent.final ? 'committed' : 'editable'}` : 'waiting for audio'}</span></div>
-                  <form className="instruction-form" onSubmit={onSubmit}><input value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder="Type an instruction, or interrupt mid-sentence…" aria-label="Agent instruction" /><button type="submit" className="send-button" disabled={!instruction.trim()} title="Send instruction"><Icon name="send" size={16} /></button></form>
+                  <form className="instruction-form" onSubmit={onSubmit}><input value={instruction} onChange={(event) => setInstruction(event.target.value)} placeholder="Type an instruction…" aria-label="Agent instruction" /><button type="submit" className="send-button" disabled={!instruction.trim()} title="Send instruction"><Icon name="send" size={16} /></button></form>
                   <div className="preset-row"><span>TRY</span><button onClick={() => void submitText(DEFAULT_INSTRUCTION)}>Deploy flow</button><button onClick={() => void submitText(SETTINGS_INSTRUCTION)}>Change my mind</button></div>
                   <div className="intent-actions"><button className="button secondary" onClick={() => void restart()}><Icon name="refresh" size={14} /> Reset scenario</button><button className="button ghost" onClick={() => void toggleRunning()}>{snapshot.running ? <Icon name="pause" size={14} /> : <Icon name="play" size={14} />}{snapshot.running ? 'Pause' : 'Resume'}</button></div>
                   <p className="intent-hint"><Icon name="spark" size={12} /> Send “Change my mind” while inference is open: the interim edit cancels the old epoch.</p>
@@ -236,7 +236,7 @@ export default function App() {
         {activeTab === 'benchmark' && <BenchmarkView summary={benchmark} loading={benchmarkLoading} error={benchmarkError} onRun={() => void runBrowserBenchmark()} />}
       </main>
 
-      <footer className="footer"><div><BrandMark size={22} /><span>SKYDIVE / OPERATION THEATER</span></div><p>Concurrent perception, inference & execution · virtual executor enabled · real OS actions require a trusted local adapter</p><span className="footer-mono">OBSERVE · LISTEN · INFER · EXECUTE</span></footer>
+      <footer className="footer"><div><BrandMark size={22} /><span>CUEBOLT / OPERATION THEATER</span></div><p>Concurrent perception, inference & execution · virtual executor enabled · real OS actions require a trusted local adapter</p><span className="footer-mono">OBSERVE · LISTEN · INFER · EXECUTE</span></footer>
       {toast && <div className="toast" role="status"><Icon name="check" size={15} /><span>{toast}</span><button onClick={() => setToast(null)}><Icon name="close" size={14} /></button></div>}
     </div>
   );

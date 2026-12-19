@@ -10,9 +10,9 @@ See [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the supplied Test 5 evidence,
 
 | Channel | Delivery | Payload | Backpressure |
 | --- | --- | --- | --- |
-| `skydive-control-v1` | Ordered, reliable | Signaling follow-up, transcripts, approvals, metrics, clock sync | Control channel must be open |
-| `skydive-frame-v1` | Unordered, `maxRetransmits: 0` | `SKF1` binary header + JPEG | One encode in flight; 2 MiB browser send threshold; drop counters |
-| `skydive-audio-v1` | Ordered, reliable | Mono 16 kHz PCM16 `ArrayBuffer` | 512 KiB browser threshold and 1 MB Deepgram threshold; drop counters |
+| `cuebolt-control-v1` | Ordered, reliable | Signaling follow-up, transcripts, approvals, metrics, clock sync | Control channel must be open |
+| `cuebolt-frame-v1` | Unordered, `maxRetransmits: 0` | `CBF1` binary header + JPEG | One encode in flight; 2 MiB browser send threshold; drop counters |
+| `cuebolt-audio-v1` | Ordered, reliable | Mono 16 kHz PCM16 `ArrayBuffer` | 512 KiB browser threshold and 1 MB Deepgram threshold; drop counters |
 
 - The signaling WebSocket requires protocol version 1 and the host pairing code. Live mode requires at least 16 pairing-code characters. Dry-run can intentionally remain open for local transport tests.
 - One browser peer is accepted at a time. Runtime start/stop operations are serialized, and peer shutdown waits for runtime cleanup.
@@ -22,7 +22,7 @@ See [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the supplied Test 5 evidence,
 
 ### Frame format
 
-`src/shared/realProtocol.ts` defines a 28-byte little-endian `SKF1` header: magic, frame id, float64 capture timestamp, width, height, JPEG length, quality, and reserved bits. Packets are capped at 8 MiB and inconsistent lengths/magic are rejected. The browser targets a **448-pixel short edge**, also caps width at 1280 pixels, encodes JPEG quality 0.72, and schedules capture at 30 FPS. Extreme aspect ratios and the width cap can reduce the short edge further. Scheduling at 30 FPS does not prove 30 encoded/sent frames per second; use the captured/encoded/dropped counters. The 448-pixel provider downscale has not been measured on physical hardware.
+`src/shared/realProtocol.ts` defines a 28-byte little-endian `CBF1` header: magic, frame id, float64 capture timestamp, width, height, JPEG length, quality, and reserved bits. Packets are capped at 8 MiB and inconsistent lengths/magic are rejected. The browser targets a **448-pixel short edge**, also caps width at 1280 pixels, encodes JPEG quality 0.72, and schedules capture at 30 FPS. Extreme aspect ratios and the width cap can reduce the short edge further. Scheduling at 30 FPS does not prove 30 encoded/sent frames per second; use the captured/encoded/dropped counters. The 448-pixel provider downscale has not been measured on physical hardware.
 
 ### Audio format
 
@@ -36,7 +36,7 @@ Runtime metrics omit `ScreenFrame.media` before control-channel JSON serializati
 
 ## 2. Host runtime
 
-`agent/AgentRuntime.ts` owns the real adapters and bridges them to `SkyDiveEngine`:
+`agent/AgentRuntime.ts` owns the real adapters and bridges them to `CueboltEngine`:
 
 - Browser JPEG packets become `ScreenFrame.media` and enter latest-only ingestion.
 - Deepgram transcript updates enter the bounded listen queue as cumulative interim/final intent revisions. Interim updates prewarm local ranking and the provider connection but never execute or open a provider inference stream.

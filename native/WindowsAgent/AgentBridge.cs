@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Automation;
 
-namespace Skydive.WindowsAgent;
+namespace Cuebolt.WindowsAgent;
 
 internal sealed class StaleCommandException(string message) : Exception(message);
 

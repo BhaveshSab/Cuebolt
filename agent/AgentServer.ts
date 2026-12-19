@@ -47,7 +47,7 @@ export class AgentServer {
       this.http.listen(this.config.port, this.config.host, () => resolveListen());
     });
     const missing = this.config.dryRun ? [] : validateLiveConfig(this.config);
-    console.log(`Skydive agent host listening on http://${this.config.host}:${this.config.port}`);
+    console.log(`Cuebolt agent host listening on http://${this.config.host}:${this.config.port}`);
     console.log(`Mode: ${this.config.dryRun ? 'DRY RUN (no OS input)' : 'LIVE'}`);
     if (missing.length) console.warn(`Live configuration incomplete: ${missing.join(', ')}`);
   }

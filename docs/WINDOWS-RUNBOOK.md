@@ -4,7 +4,7 @@ Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce ev
 
 > **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. Provider stream timing fields and mocked transport tests exist, but there is **not** a validated real same-model sequential benchmark or on-device provider/native acceptance run. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark or mocked request tests.
 
-**Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at `https://github.com/BhaveshSab/Skydive.git`. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
+**Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at the existing GitHub remote; run `git remote get-url origin` to identify it. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
 
 **Published latency-routing revision:** these Gemini media-routing, diagnostics, and test changes are now published on `main` after refactor `aa94827c148ce25f8d671f991d960f45f8a2a418`. Record the actual `git rev-parse HEAD` with your evidence because later documentation or code commits may exist. Their Linux sandbox result is **70/70 across the two requested test commands** (23 engine + 47 agent), plus a passing frontend/TypeScript build. WebRTC was not rerun for this change. These are not Windows, physical-device, live-provider, or <1,000 ms acceptance results.
 
@@ -56,11 +56,11 @@ Save this output with the final findings, along with display scaling, monitor co
 
 ## 2. Put the project on the PC
 
-Clone the published checkpoint to `C:\skydive` (recommended), then record the actual HEAD rather than assuming it:
+Clone the published checkpoint to `C:\cuebolt` (recommended), then record the actual HEAD rather than assuming it:
 
 ```powershell
-git clone https://github.com/BhaveshSab/Skydive.git C:\skydive
-Set-Location C:\skydive
+git clone YOUR_EXISTING_REPOSITORY_URL C:\cuebolt
+Set-Location C:\cuebolt
 git rev-parse HEAD
 git status --short
 npm ci
@@ -103,14 +103,14 @@ Record which mode passed. Do not hide a local-candidate failure by reporting onl
 Build and publish the native helper:
 
 ```powershell
-dotnet build ./native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release
+dotnet build ./native/WindowsAgent/Cuebolt.WindowsAgent.csproj -c Release
 powershell -NoProfile -ExecutionPolicy Bypass -File ./native/WindowsAgent/build.ps1
 ```
 
-Expected executable (relative path `native/WindowsAgent/publish/win-x64/Skydive.WindowsAgent.exe`):
+Expected executable (relative path `native/WindowsAgent/publish/win-x64/Cuebolt.WindowsAgent.exe`):
 
 ```text
-C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
+C:\cuebolt\native\WindowsAgent\publish\win-x64\Cuebolt.WindowsAgent.exe
 ```
 
 Keep the entire publish directory together. The execution-policy bypass applies only to this local build command; do not change machine-wide policy.
@@ -136,7 +136,7 @@ AGENT_PAIRING_CODE=replace-with-your-own-test-code
 AGENT_ICE_SERVERS=[]
 ```
 
-Start two terminals from `C:\skydive`:
+Start two terminals from `C:\cuebolt`:
 
 ```powershell
 # Terminal 1
@@ -159,10 +159,10 @@ Run the reproducible Chromium checks while the dry-run host and Vite are running
 ```powershell
 npx playwright install chromium
 $env:SMOKE_PAIRING_CODE = "replace-with-your-own-test-code"
-$env:SMOKE_RESULT_PATH = "C:\skydive\benchmarks\windows-smoke-typed.json"
+$env:SMOKE_RESULT_PATH = "C:\cuebolt\benchmarks\windows-smoke-typed.json"
 npm run smoke:real
 
-$env:SMOKE_RESULT_PATH = "C:\skydive\benchmarks\windows-smoke-capture.json"
+$env:SMOKE_RESULT_PATH = "C:\cuebolt\benchmarks\windows-smoke-capture.json"
 npm run smoke:real -- --capture
 ```
 
@@ -182,9 +182,9 @@ The capture smoke uses Chromium **fake devices**. It does not replace the physic
 Open the dedicated harmless test window and keep it in the foreground. In PowerShell:
 
 ```powershell
-$exe = "C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe"
+$exe = "C:\cuebolt\native\WindowsAgent\publish\win-x64\Cuebolt.WindowsAgent.exe"
 '{"id":"ping-1","type":"ping"}' | & $exe --allowed-targets '["inspect-only"]' |
-  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-ping.json
+  Tee-Object -FilePath C:\cuebolt\benchmarks\windows-native-ping.json
 ```
 
 Expected JSON contains `"ok":true` and numeric `"protocol":1`. Any other protocol, startup error, or missing response is a **fail**; do not continue to live input.
@@ -193,7 +193,7 @@ Then take a snapshot:
 
 ```powershell
 '{"id":"1","type":"snapshot"}' | & $exe --allowed-targets '["inspect-only"]' |
-  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-snapshot.json
+  Tee-Object -FilePath C:\cuebolt\benchmarks\windows-native-snapshot.json
 ```
 
 Inspect the JSON:
@@ -230,7 +230,7 @@ $request = @{
   expectedHash = $zeroHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
-  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-stale-reject.json
+  Tee-Object -FilePath C:\cuebolt\benchmarks\windows-native-stale-reject.json
 ```
 
 **No-input gate 2 — allowlist.** Use the valid hash but an ID outside the allowlist. Expected: `ok: false`, a target-not-allowlisted error, and **no mouse movement/click**:
@@ -244,7 +244,7 @@ $request = @{
   expectedHash = $expectedHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
-  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-allowlist-reject.json
+  Tee-Object -FilePath C:\cuebolt\benchmarks\windows-native-allowlist-reject.json
 ```
 
 If either no-input gate fails, **stop**. Do not proceed to a valid click.
@@ -260,7 +260,7 @@ $request = @{
   expectedHash = $expectedHash
 } | ConvertTo-Json -Compress
 $request | & $exe --allowed-targets $allowed |
-  Tee-Object -FilePath C:\skydive\benchmarks\windows-native-click.json
+  Tee-Object -FilePath C:\cuebolt\benchmarks\windows-native-click.json
 ```
 
 Expected: `ok: true`, `acknowledged: true`, the same `targetId`, coordinates inside the intended target, and the **visible intended outcome**. If the hash is stale, no click should occur; retake and inspect a fresh snapshot rather than reusing the old hash. Acknowledgement without the intended visible outcome is not a task-success pass. Record any wrong click as a failure.
@@ -288,7 +288,7 @@ DEEPGRAM_MODEL=your-available-streaming-model
 DEEPGRAM_ENDPOINTING_MS=300
 DEEPGRAM_UTTERANCE_END_MS=1000
 
-WINDOWS_AGENT_PATH=C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
+WINDOWS_AGENT_PATH=C:\cuebolt\native\WindowsAgent\publish\win-x64\Cuebolt.WindowsAgent.exe
 AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
 AGENT_REQUIRE_APPROVAL=true
 ```
@@ -367,7 +367,7 @@ The existing ignored `.cache/latency-check-summary.json` is earlier evidence, no
 1. Predeclare the metric: this project’s `finalIntentToActionMs` is **host receipt of final intent → executor acknowledgement**. Also record visible task-completion time separately if the challenge requires it.
 2. Keep model, prompt, thinking setting, target, instruction, frame workload, endpointing, DPI, and network unchanged.
 3. Run warm-ups separately, then at least **30 independent representative trials** (50+ gives a more useful tail estimate). Do not discard failed/no-action trials; report them and the success rate separately.
-4. Export after every trial into `C:\skydive\benchmarks\diagnostics`. Restart/disconnect between independent workloads where practical.
+4. Export after every trial into `C:\cuebolt\benchmarks\diagnostics`. Restart/disconnect between independent workloads where practical.
 5. Record a manual outcomes CSV at `benchmarks/outcomes.csv`: `trial,file,taskSuccess,attemptedClicks,wrongClicks,notes`. Use `true`/`false` for taskSuccess and nonnegative integers for the click counts. `attemptedClicks` means physical native click attempts, not rejected/stale commands. The summarizer cannot infer task success or wrong clicks from input acknowledgement.
 6. Run:
 
@@ -435,7 +435,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 
 | Symptom | Checks |
 | --- | --- |
-| Live config missing | Restart the host after editing `.env`; confirm it is `C:\skydive\.env`; run `Test-Path` on `WINDOWS_AGENT_PATH`. |
+| Live config missing | Restart the host after editing `.env`; confirm it is `C:\cuebolt\.env`; run `Test-Path` on `WINDOWS_AGENT_PATH`. |
 | Helper ping/startup fails | Install Microsoft.WindowsDesktop.App 8.x; keep publish files together; use the correct x64/ARM64 path; run host/target at the same integrity level. |
 | Native incomplete | Use a simpler foreground test window. Do not bypass the input disable fence. |
 | Wrong target | Wait at least one 500 ms poll; verify foreground window and the console’s **Target** title before speaking. |
@@ -448,16 +448,16 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. Timed result identities use stream `start` plus scalar/array `channel_index`; identical text at a new stream position can be intentional, while untimed messages use the conservative legacy fallback. |
 | Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
 | Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |
-| Summarizer finds no files | Use newly exported `skydive-diagnostics-v1` files, check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
+| Summarizer finds no files | Use newly exported `cuebolt-diagnostics-v1` files, check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
 | p95 too high | Use the timing decomposition above, STT endpointing, frame transport, and per-file drops. Report the result honestly rather than switching to the simulated benchmark. |
 
 ## 11. Local demo, source, findings, and repository gate
 
-The source, tests, and findings are already published at `https://github.com/BhaveshSab/Skydive.git`. **Do not run `git init` or create a replacement repository.** Publication does not prove fresh-clone or Windows acceptance; record those separately. On your PC, after the applicable tests above:
+The source, tests, and findings are already published at the existing GitHub remote; run `git remote get-url origin` to identify it. **Do not run `git init` or create a replacement repository.** Publication does not prove fresh-clone or Windows acceptance; record those separately. On your PC, after the applicable tests above:
 
 1. Confirm the local demo: dry-run host and Vite start, **Live lab** works, **Real agent** completes the typed dry-run smoke, and the README/runbook paths exist.
 2. Confirm `README.md`, `docs/FINDINGS.md`, `docs/VALIDATION.md`, `docs/ADAPTERS.md`, `docs/WINDOWS-RUNBOOK.md`, source, and tests are present. Findings must list failures and unrun conditions, not only passes. Save raw evidence in the ignored evidence paths or outside the checkout; do not assume a clean clone contains your local raw results.
-3. From `C:\skydive`, inspect the **existing** repository and its tracked content:
+3. From `C:\cuebolt`, inspect the **existing** repository and its tracked content:
 
    ```powershell
    git status --short
@@ -489,8 +489,8 @@ The source, tests, and findings are already published at `https://github.com/Bha
 5. Fresh-clone gate using the published repository:
 
    ```powershell
-   git clone https://github.com/BhaveshSab/Skydive.git C:\skydive-fresh
-   Set-Location C:\skydive-fresh
+   git clone YOUR_EXISTING_REPOSITORY_URL C:\cuebolt-fresh
+   Set-Location C:\cuebolt-fresh
    git rev-parse HEAD
    npm ci
    npm run build

@@ -59,7 +59,7 @@ export function commandStaleReason(
  * supervisor owns at most one model stream and aborts it when its snapshot becomes
  * stale. The execute loop consumes complete commands independently of the model.
  */
-export class SkyDiveEngine {
+export class CueboltEngine {
   private readonly frameQueue = new AsyncQueue<ScreenFrame>(1);
   private readonly audioQueue = new AsyncQueue<AudioChunk>(256);
   private readonly actionQueue: AsyncQueue<Command>;

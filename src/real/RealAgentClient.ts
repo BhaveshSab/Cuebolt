@@ -401,7 +401,7 @@ export class RealAgentClient {
     this.audioContext = context;
     await context.audioWorklet.addModule('/pcm-worklet.js');
     const source = context.createMediaStreamSource(mic);
-    const node = new AudioWorkletNode(context, 'skydive-pcm');
+    const node = new AudioWorkletNode(context, 'cuebolt-pcm');
     const silentSink = context.createGain();
     silentSink.gain.value = 0;
     node.port.onmessage = (event: MessageEvent<ArrayBuffer>) => this.sendAudio(event.data);

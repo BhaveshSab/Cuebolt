@@ -1,4 +1,4 @@
-# Skydive — Operation Theater
+# Cuebolt — Operation Theater
 
 A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini, Deepgram, and a Windows UI Automation helper.
 
@@ -77,7 +77,7 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
    GEMINI_API_KEY=...
    GEMINI_MODEL=choose-a-current-fast-multimodal-model
    DEEPGRAM_API_KEY=...
-   WINDOWS_AGENT_PATH=C:\skydive\native\WindowsAgent\publish\win-x64\Skydive.WindowsAgent.exe
+   WINDOWS_AGENT_PATH=C:\cuebolt\native\WindowsAgent\publish\win-x64\Cuebolt.WindowsAgent.exe
    AGENT_ALLOWED_TARGETS=harmless-button
    AGENT_REQUIRE_APPROVAL=true
    ```
@@ -110,7 +110,7 @@ npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test
 npm run test:all              # 64 tests with the default STUN configuration
 
 # With a .NET 8 SDK (separate from the Node build):
-dotnet build native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release
+dotnet build native/WindowsAgent/Cuebolt.WindowsAgent.csproj -c Release
 ```
 
 With the dry-run host and Vite running, the repository also includes an actual Chromium smoke test:
@@ -175,7 +175,7 @@ typed/approved control ─ordered WebRTC──┘          │
 src/engine/                    virtual contracts, four loops, queues, fencing, benchmark
 src/real/RealAgentClient.ts    browser signaling, WebRTC, JPEG/PCM capture, clock sync
 src/components/RealAgentPanel.tsx
-src/shared/realProtocol.ts     channel names, SKF1 framing, limits, control unions
+src/shared/realProtocol.ts     channel names, CBF1 framing, limits, control unions
 agent/                         host, peer session, runtime, Gemini/Deepgram, executors, tests
 native/WindowsAgent/           .NET 8 UI Automation / SendInput helper and build script
 public/pcm-worklet.js          mono 16 kHz PCM16 downsampling

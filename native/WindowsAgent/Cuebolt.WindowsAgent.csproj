@@ -5,8 +5,8 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>Skydive.WindowsAgent</AssemblyName>
-    <RootNamespace>Skydive.WindowsAgent</RootNamespace>
+    <AssemblyName>Cuebolt.WindowsAgent</AssemblyName>
+    <RootNamespace>Cuebolt.WindowsAgent</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>

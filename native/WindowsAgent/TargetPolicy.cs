@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace Skydive.WindowsAgent;
+namespace Cuebolt.WindowsAgent;
 
 internal sealed class TargetPolicy
 {

@@ -33,7 +33,7 @@ export function VirtualScreen({ frame, lastAction, now, running, onTarget }: Vir
     <div className="virtual-shell">
       <div className="virtual-browserbar">
         <div className="browser-dots"><i /><i /><i /></div>
-        <div className="browser-address"><span className="address-lock">⌁</span> app.skydive.local / apollo</div>
+        <div className="browser-address"><span className="address-lock">⌁</span> app.cuebolt.local / apollo</div>
         <span className="virtual-badge">VIRTUAL OS</span>
       </div>
       <div className="virtual-body">

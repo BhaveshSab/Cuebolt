@@ -6,7 +6,7 @@ For the supplied Live Test 5 exports, exact evidence limits, corrections, and re
 
 A FIFO is the wrong backpressure policy for perception. Thirty frames per second consumed at two inferences per second can accumulate seconds of stale context even when every frame is eventually “processed.”
 
-Skydive therefore uses:
+Cuebolt therefore uses:
 
 - atomic capacity-one `pushLatest()` frame ingestion;
 - a `LatestSlot<ScreenFrame>` that always retains the freshest pixels for execution and the next model snapshot;

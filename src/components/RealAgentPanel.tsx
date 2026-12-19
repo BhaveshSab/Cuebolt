@@ -127,7 +127,7 @@ export function RealAgentPanel() {
     }
     const safeHost = host ? Object.fromEntries(Object.entries(host).filter(([key]) => key !== 'iceServers')) : null;
     const payload = {
-      kind: 'skydive-diagnostics-v1',
+      kind: 'cuebolt-diagnostics-v1',
       exportedAt: new Date().toISOString(),
       mode: dryRun ? 'dry-run' : 'live',
       host: safeHost,
@@ -150,7 +150,7 @@ export function RealAgentPanel() {
     const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = `skydive-diagnostics-${payload.exportedAt.replace(/[:.]/g, '-')}.json`;
+    anchor.download = `cuebolt-diagnostics-${payload.exportedAt.replace(/[:.]/g, '-')}.json`;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();

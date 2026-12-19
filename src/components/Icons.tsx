@@ -73,9 +73,9 @@ export function Icon({ name, size = 18, ...props }: { name: IconName; size?: num
 export function BrandMark({ size = 34 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 40 40" fill="none" aria-hidden="true">
-      <rect width="40" height="40" rx="12" fill="#C8F56A" />
-      <path d="M8 21.5 32 8 23.5 32 18 23 8 21.5Z" fill="#0B0E13" />
-      <path d="m18 23 14-15-15 11" stroke="#C8F56A" strokeWidth="1.8" strokeLinejoin="round" />
+      <rect width="40" height="40" rx="12" fill="#FFD166" />
+      <path d="M28.5 11.5a11 11 0 1 0 0 17" stroke="#07111F" strokeWidth="5" strokeLinecap="round" />
+      <path d="m22 7-8 12h6l-1 14 9-16h-6V7Z" fill="#07111F" />
     </svg>
   );
 }

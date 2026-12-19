@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
-namespace Skydive.WindowsAgent;
+namespace Cuebolt.WindowsAgent;
 
 internal static class ProtocolJson
 {

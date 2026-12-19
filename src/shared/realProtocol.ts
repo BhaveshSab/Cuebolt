@@ -1,10 +1,10 @@
 export const REAL_CHANNELS = {
-  frame: 'skydive-frame-v1',
-  audio: 'skydive-audio-v1',
-  control: 'skydive-control-v1',
+  frame: 'cuebolt-frame-v1',
+  audio: 'cuebolt-audio-v1',
+  control: 'cuebolt-control-v1',
 } as const;
 
-export const FRAME_MAGIC = [0x53, 0x4b, 0x46, 0x31] as const; // SKF1
+export const FRAME_MAGIC = [0x43, 0x42, 0x46, 0x31] as const; // CBF1
 export const FRAME_HEADER_BYTES = 28;
 export const MAX_FRAME_PACKET_BYTES = 8 * 1024 * 1024;
 export const MAX_AUDIO_PACKET_BYTES = 64 * 1024;

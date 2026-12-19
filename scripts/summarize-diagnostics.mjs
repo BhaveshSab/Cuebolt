@@ -91,7 +91,7 @@ for (const name of entries) {
     invalidJsonFiles.push(name);
     continue;
   }
-  if (payload.kind !== 'skydive-diagnostics-v1') continue;
+  if (payload.kind !== 'cuebolt-diagnostics-v1') continue;
   if (payload.mode !== 'live') {
     if (payload.mode === 'dry-run') dryRunFilesSkipped += 1;
     continue;
@@ -131,7 +131,7 @@ for (const name of entries) {
 }
 
 if (!perFile.length) {
-  throw new Error(`No live skydive-diagnostics-v1 files found in ${directory}. Dry-run and unknown-mode evidence is always excluded.`);
+  throw new Error(`No live cuebolt-diagnostics-v1 files found in ${directory}. Dry-run and unknown-mode evidence is always excluded.`);
 }
 
 const uniqueTimings = [...timings.values()];
@@ -142,7 +142,7 @@ const latestValues = uniqueTimings
 const finalSummary = summarize(finalValues);
 const routeSummary = summarizeActionRoutes(uniqueTimings);
 const result = {
-  kind: 'skydive-diagnostics-summary-v1',
+  kind: 'cuebolt-diagnostics-summary-v1',
   generatedAt: new Date().toISOString(),
   sourceDirectory: directory,
   filesAnalyzed: perFile.length,

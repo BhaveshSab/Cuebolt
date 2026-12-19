@@ -48,7 +48,7 @@ The checked-in `scripts/smoke-real.mjs` refuses to run unless the host banner sa
 
 ### Windows helper
 
-- `/home/user/.cache/dotnet/dotnet build native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release` — **0 warnings, 0 errors** at the latest checkpoint.
+- `/home/user/.cache/dotnet/dotnet build native/WindowsAgent/Cuebolt.WindowsAgent.csproj -c Release` — **0 warnings, 0 errors** at the latest checkpoint.
 - Direct source audit and fake-native contract tests cover numeric `protocol: 1`, compact-ID-to-original-UIA mapping, string `compactId` wire format, coordinate-click rejection, and fresh-snapshot/hash/allowlist/unique-target/bounds/foreground/hit-test/final-input fences.
 - **Not executed on Windows.** No claim is made about UI Automation provider compatibility, actual coordinates, permissions, native latency, modal ancestry, or click success. The latest source has not been re-published or physically tested after these edits.
 

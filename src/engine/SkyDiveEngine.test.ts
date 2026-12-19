@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { abortableDelay, delay } from './async';
-import { DemoExecutor, DemoWorld, type DemoModelConfig } from './demo';
+import { DEFAULT_INSTRUCTION, DemoExecutor, DemoWorld, ScriptedModel, type DemoModelConfig } from './demo';
 import { SkyDiveEngine, commandStaleReason } from './SkyDiveEngine';
 import type { Command, Executor, IntentState, ModelAdapter, ModelInput, ScreenFrame } from './types';
 
@@ -76,6 +76,10 @@ test('static frames are coalesced and model completion does not cause idle infer
     engine.start();
     engine.pushFrame(world.tick());
     engine.pushAudio({ text: 'Observe only', final: true });
+    await waitFor(() => {
+      const stats = engine.getSnapshot().stats;
+      return stats.framesSeen >= 25 && stats.framesCoalesced >= 24;
+    });
     await delay(90);
     const snapshot = engine.getSnapshot();
     assert.equal(calls, 1);
@@ -148,6 +152,154 @@ test('an interim edit cancels old inference and the final replacement gets a new
     assert.equal(starts[1].intent.final, true);
     assert.ok(starts[1].intent.revision > starts[0].intent.revision);
     assert.equal(engine.getSnapshot().stats.inferencesCancelled, 1);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('duplicate clicks are suppressed per intent without blocking multi-step or revised commands', async () => {
+  let frame: ScreenFrame = {
+    frameId: 1,
+    capturedAt: Date.now(),
+    uiVersion: 1,
+    semanticHash: 'hash-1',
+    scene: {
+      name: 'test',
+      title: 'Test',
+      elements: [
+        { id: 'deploy-button', label: 'Deploy', kind: 'button', enabled: true, rect: { x: 0, y: 0, width: 0.2, height: 0.1 } },
+        { id: 'preflight-button', label: 'Preflight', kind: 'button', enabled: true, rect: { x: 0.3, y: 0, width: 0.2, height: 0.1 } },
+      ],
+    },
+  };
+  const starts: ModelInput[] = [];
+  const model: ModelAdapter = {
+    async *stream(input) {
+      starts.push(input);
+      const target = input.intent.text === 'Revised command'
+        ? 'deploy-button'
+        : input.frame.uiVersion >= 3 ? 'preflight-button' : 'deploy-button';
+      yield {
+        type: 'command',
+        command: { id: `click-${starts.length}`, type: 'click', target, label: target, frameSensitive: true },
+      };
+      yield { type: 'done' };
+    },
+  };
+  const executed: Command[] = [];
+  const executor: Executor = {
+    validate: (command, current) => current.scene.elements.some((element) => element.id === command.target && element.enabled !== false),
+    execute: async (command) => {
+      await delay(10);
+      executed.push(command);
+    },
+  };
+  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  const pushUi = (version: number) => {
+    frame = { ...frame, frameId: version, capturedAt: Date.now(), uiVersion: version, semanticHash: `hash-${version}` };
+    engine.pushFrame(frame);
+  };
+  const waitForIdle = () => waitFor(() => engine.getSnapshot().activeInference === null);
+
+  try {
+    engine.start();
+    pushUi(1);
+    engine.pushAudio({ text: 'Deploy', final: true });
+    await waitFor(() => engine.getSnapshot().stats.commandsExecuted === 1);
+    await waitForIdle();
+    assert.equal(executed[0].target, 'deploy-button');
+
+    pushUi(2);
+    await waitFor(() => engine.getSnapshot().stats.commandsDuplicate >= 1);
+    await waitForIdle();
+    assert.equal(executed.length, 1, 'UI v2 must not repeat the successful UI v1 click');
+    assert.ok(starts.some((input) => input.frame.uiVersion === 2), 'the regression must exercise a fresh UI v2 inference');
+
+    pushUi(3);
+    await waitFor(() => engine.getSnapshot().stats.commandsExecuted === 2);
+    await waitForIdle();
+    assert.equal(executed[1].target, 'preflight-button', 'a different next-step target remains allowed');
+
+    const previousRevision = executed[1].intentRevision;
+    engine.pushAudio({ text: 'Revised command', final: false });
+    engine.pushAudio({ text: 'Revised command', final: true });
+    await waitFor(() => engine.getSnapshot().stats.commandsExecuted === 3);
+    assert.equal(executed[2].target, 'deploy-button');
+    assert.ok(executed[2].intentRevision > previousRevision, 'a revised intent rearms the target');
+    assert.equal(engine.getSnapshot().stats.commandsDuplicate, 1);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('a failed click is not remembered and a fresh-UI retry remains allowed', async () => {
+  let frame: ScreenFrame = {
+    frameId: 1,
+    capturedAt: Date.now(),
+    uiVersion: 1,
+    semanticHash: 'hash-1',
+    scene: {
+      name: 'test',
+      title: 'Test',
+      elements: [{ id: 'deploy-button', label: 'Deploy', kind: 'button', enabled: true, rect: { x: 0, y: 0, width: 0.2, height: 0.1 } }],
+    },
+  };
+  const model: ModelAdapter = {
+    async *stream() {
+      yield {
+        type: 'command',
+        command: { id: `retry-${frame.uiVersion}`, type: 'click', target: 'deploy-button', label: 'Deploy', frameSensitive: true },
+      };
+      yield { type: 'done' };
+    },
+  };
+  let attempts = 0;
+  const executor: Executor = {
+    execute: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('simulated input failure');
+    },
+  };
+  const engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: 0 });
+  try {
+    engine.start();
+    engine.pushFrame(frame);
+    engine.pushAudio({ text: 'Deploy', final: true });
+    await waitFor(() => engine.getSnapshot().stats.executionErrors === 1);
+    await waitFor(() => engine.getSnapshot().activeInference === null);
+
+    frame = { ...frame, frameId: 2, capturedAt: Date.now(), uiVersion: 2, semanticHash: 'hash-2' };
+    engine.pushFrame(frame);
+    await waitFor(() => engine.getSnapshot().stats.commandsExecuted === 1);
+    assert.equal(attempts, 2);
+    assert.equal(engine.getSnapshot().stats.commandsDuplicate, 0);
+  } finally {
+    await engine.stop();
+  }
+});
+
+test('the scripted multi-step demo still reaches verified success', async () => {
+  const world = new DemoWorld();
+  const model = new ScriptedModel(fastConfig);
+  const clicks: string[] = [];
+  let engine: SkyDiveEngine;
+  const base = new DemoExecutor(world, fastConfig, () => engine.pushFrame(world.tick()));
+  const executor: Executor = {
+    validate: (command, frame) => base.validate(command, frame),
+    execute: async (command) => {
+      await base.execute(command);
+      if (command.type === 'click') clicks.push(command.target!);
+    },
+  };
+  engine = new SkyDiveEngine({ model, executor, minInferenceIntervalMs: fastConfig.minInferenceIntervalMs });
+  try {
+    engine.start();
+    engine.pushFrame(world.tick());
+    engine.pushAudio({ text: DEFAULT_INSTRUCTION, final: true });
+    await waitFor(() => world.view.frame.scene.name === 'success', 3000);
+    await delay(30);
+    assert.deepEqual(clicks, ['deploy-button', 'preflight-button', 'confirm-deploy']);
+    assert.equal(engine.getSnapshot().stats.commandsDuplicate, 0);
   } finally {
     await engine.stop();
   }

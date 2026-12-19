@@ -14,6 +14,7 @@ interface EngineStatsView {
   inferencesCancelled?: number;
   commandsExecuted?: number;
   commandsStale?: number;
+  commandsDuplicate?: number;
   latencySamples?: number[];
 }
 
@@ -227,7 +228,7 @@ export function RealAgentPanel() {
             {snapshot.approvals.length === 0 && <div className="real-no-approvals"><Icon name="check" size={14} />No action is waiting for approval.</div>}
             {snapshot.approvals.map((approval) => <div className="real-approval" key={approval.commandId}><div><strong>{approval.label}</strong><code>{approval.target}</code></div><button className="button ghost" onClick={() => client.respondApproval(approval.commandId, false)}>Reject</button><button className="button primary" onClick={() => client.respondApproval(approval.commandId, true)}>Approve once</button></div>)}
           </div>
-          <div className="real-engine-metrics"><span>Inference <b>{engineStats?.inferencesStarted ?? 0}</b></span><span>Cancelled <b>{engineStats?.inferencesCancelled ?? 0}</b></span><span>Executed <b>{engineStats?.commandsExecuted ?? 0}</b></span><span>Stale <b>{engineStats?.commandsStale ?? 0}</b></span><span>Tokens <b>{snapshot.metrics?.usage?.totalTokens ?? '—'}</b></span><span>Intent→click p95 <b>{formatMs(intentClickP95)} · n={successfulClicks.length}</b></span></div>
+          <div className="real-engine-metrics"><span>Inference <b>{engineStats?.inferencesStarted ?? 0}</b></span><span>Cancelled <b>{engineStats?.inferencesCancelled ?? 0}</b></span><span>Executed <b>{engineStats?.commandsExecuted ?? 0}</b></span><span>Stale <b>{engineStats?.commandsStale ?? 0}</b></span><span>Duplicate <b>{engineStats?.commandsDuplicate ?? 0}</b></span><span>Tokens <b>{snapshot.metrics?.usage?.totalTokens ?? '—'}</b></span><span>Intent→click p95 <b>{formatMs(intentClickP95)} · n={successfulClicks.length}</b></span></div>
         </section>
 
         <section className="panel real-events-panel">

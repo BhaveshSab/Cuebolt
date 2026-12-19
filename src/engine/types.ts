@@ -134,6 +134,7 @@ export interface EngineStats {
   commandsStreamed: number;
   commandsExecuted: number;
   commandsStale: number;
+  commandsDuplicate: number;
   commandsInvalid: number;
   executionErrors: number;
   queueDropped: number;
@@ -179,6 +180,7 @@ export const defaultStats = (): EngineStats => ({
   commandsStreamed: 0,
   commandsExecuted: 0,
   commandsStale: 0,
+  commandsDuplicate: 0,
   commandsInvalid: 0,
   executionErrors: 0,
   queueDropped: 0,

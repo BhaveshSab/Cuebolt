@@ -10,9 +10,9 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 | Path | State | Evidence |
 | --- | --- | --- |
-| Four-loop virtual engine | Working | 5 deterministic race/fencing tests |
+| Four-loop virtual engine | Working | 8 deterministic race/fencing/repeat-suppression tests |
 | Sequential vs concurrent harness | Working, simulated | 7 paired raw trials in `benchmarks/latest.json` |
-| Protocol/provider/executor adapters | Implemented; deterministic tests pass | 15 tests, including mocked Gemini/Deepgram, fake-native fencing, and runtime snapshot/session races |
+| Protocol/provider/executor adapters | Implemented; deterministic tests pass | 18 tests, including mocked Gemini request bodies, Deepgram, fake-native fencing, and runtime snapshot/session races |
 | Node↔Node WebRTC | Default STUN works in the sandbox; host-candidate-only mode failed here | Offer/answer plus JPEG, PCM, and control channels with STUN; `AGENT_TEST_STUN=off` timed out |
 | Chromium→Vite proxy→Node host | Working in dry-run | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
 | Chromium screen/microphone capture | Transport tested with Chromium fake devices | JPEG and 16 kHz PCM observed; drop counters exercised; no browser errors |
@@ -88,6 +88,14 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
 
 The current live executor accepts only **allowlisted click, wait, and screenshot** commands. Typing, keys, scrolling, shell execution, and arbitrary coordinates are rejected. Gemini calls use streaming HTTP/SSE; Deepgram uses a persistent streaming WebSocket. Optional Gemini `cachedContent` must already exist—the host does not create or manage a cache.
 
+### Gemini 3 prompt/latency controls
+
+Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking uses `thinkingLevel`, never `thinkingBudget`: supported models default to `MINIMAL`, documented models without `MINIMAL` use `LOW`, and unknown Gemini 3 aliases receive no automatic thinking field. Older models retain optional `thinkingBudget`. `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` provide explicit overrides; the thinking-level override is accepted only for Gemini 3.x models. See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the capability table.
+
+The prompt sends only enabled, positive-area `button`/`toggle` targets as exact `id`/`label`/`kind`; disabled controls, inputs, generic/empty panes, unknown kinds, and normalized bounds are omitted. UI Automation—not pixel OCR—resolves the final click target. After a successful click, the engine suppresses another click to that target within the same intent revision and increments `commandsDuplicate`. Different targets still support multi-step plans, and a revised intent rearms the target. An intentional repeated click to the same target therefore requires a new finalized intent; UI-triggered inference is not globally disabled.
+
+These are payload/orchestration changes, **not measured real-world latency or quality results**. Validate provider acceptance, exact-target selection, task success, and wrong-click rate on the Windows PC; use the overrides to raise resolution/thinking if quality regresses.
+
 ### Foreground and approval constraint
 
 The native helper intentionally targets only the **foreground** window. On one PC, focusing the browser to approve an action can change the foreground hash and correctly produce a stale drop. Use a second-device browser console for approved control of another app. `AGENT_REQUIRE_APPROVAL=false` is available only for a controlled demo where the operator accepts the risk and keeps the intended target foregrounded.
@@ -96,10 +104,10 @@ The native helper intentionally targets only the **foreground** window. On one P
 
 ```bash
 npm run build                 # TypeScript + Vite production bundle
-npm test                      # 5 virtual engine tests
-npm run agent:test            # 15 deterministic real-adapter/runtime tests
+npm test                      # 8 virtual engine tests
+npm run agent:test            # 18 deterministic real-adapter/runtime tests
 npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test
-npm run test:all              # 21 tests with the default STUN configuration
+npm run test:all              # 27 tests with the default STUN configuration
 
 # With a .NET 8 SDK (separate from the Node build):
 dotnet build native/WindowsAgent/Skydive.WindowsAgent.csproj -c Release
@@ -155,8 +163,8 @@ typed/approved control ─ordered WebRTC──┘          │
 1. **Frames are replaceable; commands are not.** Capture uses latest-only ingestion; complete commands wait in a bounded action queue.
 2. **Fresh pixels do not always justify inference.** The latest frame is retained, while semantic/UI changes wake the model. Natural model completion does not cause idle inference.
 3. **One active model stream.** Interim edits immediately invalidate old work; only final non-empty intent starts replacement inference.
-4. **Execution is fenced.** Commands carry frame/UI/hash/intent epochs. The host re-fences after approval; the native helper takes a fresh snapshot, hit-tests the target, and fences again before `SendInput`.
-5. **Failure is explicit.** Capture/audio drops, stale commands, invalid targets, provider errors, and native acknowledgements are observable. Input acknowledgement is not task-success verification.
+4. **Execution is fenced and repeats are suppressed.** Commands carry frame/UI/hash/intent epochs. The host re-fences after approval; the native helper takes a fresh snapshot, hit-tests the target, and fences again before `SendInput`. A successful target cannot be clicked again under the same intent revision.
+5. **Failure is explicit.** Capture/audio drops, stale/duplicate/invalid commands, provider errors, and native acknowledgements are observable. Input acknowledgement is not task-success verification.
 6. **Physical input is not transactional.** A final fence narrows the stale-coordinate window but cannot eliminate a simultaneous human/application change.
 
 ## File map

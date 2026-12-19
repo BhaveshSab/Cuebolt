@@ -109,6 +109,8 @@ export class AgentRuntime {
         baseUrl: this.config.gemini.baseUrl,
         cachedContent: this.config.gemini.cachedContent,
         thinkingBudget: this.config.gemini.thinkingBudget,
+        thinkingLevel: this.config.gemini.thinkingLevel,
+        mediaResolution: this.config.gemini.mediaResolution,
         onUsage: (usage) => {
           if (generation === this.lifecycleGeneration) this.metrics.usage = usage;
         },

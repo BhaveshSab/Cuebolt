@@ -81,7 +81,7 @@ export default function App() {
   const stats = snapshot.engine.stats;
   const latency = stats.lastLatencyMs;
   const latencyP50 = percentile(stats.latencySamples, 50);
-  const staleWork = stats.inferencesCancelled + stats.commandsStale + stats.commandsInvalid;
+  const staleWork = stats.inferencesCancelled + stats.commandsStale + stats.commandsDuplicate + stats.commandsInvalid;
   const coalescedPct = stats.framesSeen ? (stats.framesCoalesced / stats.framesSeen) * 100 : 0;
   const scene = snapshot.world.frame.scene;
   const intent = snapshot.engine.intent;

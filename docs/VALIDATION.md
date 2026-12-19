@@ -8,13 +8,14 @@ Validation date: 2026-12-18. Environment: Node 20.20.2, Chromium 155.0.8059.12, 
 
 | Original condition | Status | What is actually proven | What remains |
 | --- | --- | --- | --- |
-| Concurrent observe / listen / infer / execute | **Virtual proven; real path partial** | Five engine tests; the dry-run browser command used the same engine | Live provider/native workload and race behavior |
+| Concurrent observe / listen / infer / execute | **Virtual proven; real path partial** | Eight engine tests, including fresh-UI duplicate suppression and the three-click multi-step demo; the dry-run browser command used the same engine | Live provider/native workload and race behavior |
 | 30 FPS capture vs ~2 FPS inference | **Configured; hardware unproven** | Browser schedules 30 FPS; engine minimum start interval is 500 ms; fake-device JPEG/PCM smoke passed | Sustained physical capture/encode/delivery rates and provider inference rate |
 | Latest-frame backpressure | **Engine proven; real network partial** | Atomic latest-only queue/coalescing tests; browser encode/send thresholds and drop counters exercised | Sustained congested WebRTC/provider measurements |
 | Stale-coordinate rejection | **Virtual and fake-native proven; Windows unproven** | UI/intent/hash fencing tests; stale approval sends no fake-native click; helper has fresh snapshot/hash/hit-test/final fence | Real UI Automation trees, DPI/monitors, foreground changes, physical wrong-click rate |
 | Mid-sentence instruction changes / barge-in | **Virtual and STT-state proven; audio unproven** | Intent epoch cancellation tests; Deepgram interim/final/reset/duplicate-endpoint tests | Real microphone hypotheses, endpoint timing, provider cancellation, audible barge-in |
 | Idle inference control | **Virtual proven; provider cost unproven** | Static-frame test shows no inference restart after natural completion | Live idle token/request count over a representative session |
 | Execute complete streamed commands | **Parser and dry-run proven; Gemini unproven** | Fragmented JSON/SSE tests; actual Chromium typed command produced one complete dry-run action | Live Gemini stream fragmentation, cancellation, multi-step quality, and exported provider stream-completion timestamps for rigorous before/after-full-stream proof |
+| Gemini 3 LOW media/thinking, actionable prompt, and repeat-click guard | **Mocked request bodies and virtual engine proven; live unproven** | Exact REST field/enum tests; disabled/non-actionable/bounds filtering; fresh-UI duplicate, failed-retry, revised-intent, and multi-step regressions | Live provider acceptance, LOW/MINIMAL task quality, physical wrong-click rate, and real latency effect |
 | Sequential baseline with same model | **Simulated only** | Seven paired scripted trials with alternating order and raw JSON | Same real model/workload sequential vs concurrent runs with raw per-trial components |
 | Demo / repository / findings | **Present locally** | Virtual lab, Real agent tab, source, tests, README, adapter/findings docs | Record repository publication and fresh-clone verification using the repository gate |
 | Real p95 < 1,000 ms | **Not demonstrated** | Only scripted concurrent p95 888.2 ms | Real p50/p95/p99 on target hardware/network, plus task success and wrong-click rate |
@@ -25,18 +26,18 @@ Validation date: 2026-12-18. Environment: Node 20.20.2, Chromium 155.0.8059.12, 
 ### Node / TypeScript
 
 - `npm run build` — passed; TypeScript and the Vite production bundle succeeded.
-- `npm test` — **5/5 passed**.
-- `npm run agent:test` — **15/15 passed**.
+- `npm test` — **8/8 passed**.
+- `npm run agent:test` — **18/18 passed**.
 - `npm run agent:test:webrtc` with default Google STUN — **1/1 passed**; Node offer/answer and all three data channels.
-- `npm run test:all` — **21/21 passed** with that default STUN configuration.
-- `AGENT_TEST_STUN=off npm run agent:test:webrtc` — **failed** with the 10-second timeout while waiting for data channels to open. Usable host candidates were unavailable in this sandbox. This is a separate failed check, not included in the 21/21 default-STUN result; run it on the Windows PC and record its actual outcome.
+- `npm run test:all` — **27/27 passed** with that default STUN configuration.
+- `AGENT_TEST_STUN=off npm run agent:test:webrtc` — **failed** with the 10-second timeout while waiting for data channels to open. Usable host candidates were unavailable in this sandbox. This is a separate failed check, not included in the 27/27 default-STUN result; run it on the Windows PC and record its actual outcome.
 
 ### Actual Chromium dry-run smoke
 
 The checked-in `scripts/smoke-real.mjs` refuses to run unless the host banner says dry-run. Browser peers were run serially.
 
 - Typed mode: connected, one inference, one executed command, zero stale commands, one raw action timing, no browser errors.
-- Latest capture mode: **27 captured / 26 encoded / 5 dropped**, **18 audio packets / 0 dropped**, one executed dry-run command, and no browser errors.
+- Latest capture mode: **26 captured / 25 encoded / 6 dropped**, **17 audio packets / 0 dropped**, one executed dry-run command, zero stale/duplicate commands, and no browser errors.
 - Typed, capture, and correct-pairing exports passed recursive omission checks for ICE/TURN credential, username, pairing-code, and API-key fields. Capture also passed JPEG-byte omission.
 - Pairing mode: correct code completed the browser flow; a wrong-code Node WebSocket client through Vite received `Pairing code rejected` and close code **1008**.
 - All four tabs had zero horizontal overflow at 390 px in the final smoke modes.

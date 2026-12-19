@@ -27,6 +27,8 @@ The real path adds three more boundaries:
 
 Deterministic tests prove that a UI change after validation drops a virtual click, stale intent/UI after approval sends **no native click request** to the fake helper, missing/truncated/error snapshots fence runtime commands, and a late snapshot cannot unlock a replacement session.
 
+A successful click also records its target for the current intent revision. A fresh-UI inference requesting that target again is dropped as `commandsDuplicate`; different targets, failed-click retries, and revised intents remain allowed. The exact three-click scripted deployment still reaches success. **Trade-off:** an intentional same-target repeat under one finalized intent is blocked and requires a revised intent; this guard does not attempt to infer whether two identical labels on different screens are semantically different tasks.
+
 **Residual risk:** physical input is not transactional. A user or application can change the UI after the final native fence. Input acknowledgement also does not prove task success. Human/input arbitration and post-action verification are still required.
 
 ## 3. Mid-sentence edits must invalidate permission, not just text
@@ -49,7 +51,7 @@ Natural model completion does not notify the semantic change signal. Another str
 
 The real runtime serializes start/stop so disconnecting during provider/native initialization cannot leave an orphaned engine or let an older startup stop a newer session. Lifecycle generations also reject late native snapshots, transcripts, usage, and action callbacks from an older session. Audio and typed intent received before a complete native target snapshot are dropped rather than queued. Native transport failure disables that helper session rather than risking crossed requests after a timeout.
 
-Gemini currently uses cancellable streaming HTTP/SSE per inference with optional existing cached content. Deepgram uses a persistent WebSocket. Provider-side cache creation/refresh, delta-only UI context, and persistent Gemini transport are not implemented.
+Gemini currently uses cancellable streaming HTTP/SSE per inference with optional existing cached content. Gemini 3 defaults to LOW global media resolution and exact-model-gated thinking levels; its prompt omits disabled/non-actionable/empty elements and pixel bounds. Deepgram uses a persistent WebSocket. Provider-side cache creation/refresh, delta-only UI context, and persistent Gemini transport are not implemented. The lower-resolution/thinking settings have not been evaluated for live task quality or latency.
 
 ## 5. What the simulated benchmark proves
 
@@ -75,10 +77,10 @@ The concurrent path executes the first complete command before the full stream a
 
 ## 6. What the real smoke tests actually establish
 
-- **15 deterministic real-adapter tests:** binary framing, command parsing, SSE boundaries, mocked Gemini media/usage, Deepgram utterance state, dry-run runtime construction/typed execution, fake-native ping/allowlist/hash/approval/stale behavior, early-input dropping, missing/truncated/error snapshot fencing, browser-to-target transitions, and late-snapshot session races.
+- **18 deterministic real-adapter tests:** binary framing, command parsing, SSE boundaries, mocked Gemini media/usage/request configuration/actionable-prompt filtering, Deepgram utterance state, dry-run runtime construction/typed execution, fake-native ping/allowlist/hash/approval/stale behavior, early-input dropping, missing/truncated/error snapshot fencing, browser-to-target transitions, and late-snapshot session races.
 - **Node WebRTC integration:** offer/answer and JPEG, PCM, and control messages across all three data channels passed with default Google STUN. `AGENT_TEST_STUN=off` was executed separately and timed out while opening channels in this sandbox; this is not browser or production-network proof.
 - **Actual Chromium dry-run:** Vite `/agent` proxy → signaling → browser/Node WebRTC → runtime → typed instruction → complete command → explicit `DRY RUN — no OS input was sent` receipt.
-- **Actual Chromium capture with fake devices:** latest saved run captured 27 frames, encoded 26, dropped 5, and sent 18 audio packets with 0 audio drops. Screen preview, JPEG encoding/send, PCM worklet/send, drop counters, and disconnect worked without browser errors. Fake devices are not physical hardware.
+- **Actual Chromium capture with fake devices:** latest saved run captured 26 frames, encoded 25, dropped 6, and sent 17 audio packets with 0 audio drops. Screen preview, JPEG encoding/send, PCM worklet/send, drop counters, and disconnect worked without browser errors. Fake devices are not physical hardware.
 - **Diagnostics hygiene:** typed, capture, and correct-pairing smokes recursively asserted omission of ICE/TURN credential, username, pairing-code, and API-key fields. Capture also asserted JPEG-byte omission. Exports can still contain transcripts/UI text.
 - **Responsive regression:** Real agent, Live lab, Architecture, and Benchmark had zero horizontal overflow at 390 px and no browser errors.
 - **Windows compile:** .NET build and `win-x64` publish succeeded with 0 warnings/errors and produced a PE32+ executable. No Windows UI Automation or input call has run here.

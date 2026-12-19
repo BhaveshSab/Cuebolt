@@ -70,10 +70,10 @@ npm run agent:test:webrtc
 Expected on Windows:
 
 - Build succeeds.
-- Engine: **5 passed**.
-- Adapter/runtime/native: **10 passed, 5 skipped**. The five skipped tests use a POSIX fake-helper fixture; real Windows helper checks are manual steps below.
+- Engine: **8 passed**.
+- Adapter/runtime/native: **13 passed, 5 skipped**. The five skipped tests use a POSIX fake-helper fixture; real Windows helper checks are manual steps below.
 - Local Node WebRTC: **1 passed** when host ICE candidates work.
-- Total across those commands: **16 passed, 5 skipped**, not the Linux sandbox’s 21/21.
+- Total across those commands: **22 passed, 5 skipped**, not the Linux sandbox’s 27/27.
 
 If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
 
@@ -272,7 +272,8 @@ AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
 AGENT_REQUIRE_APPROVAL=true
 ```
 
-- Remove `GEMINI_THINKING_BUDGET` if the selected model does not support it.
+- For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
+- LOW media and MINIMAL/LOW thinking are latency/quality trade-offs, not guaranteed improvements. If target selection or task success regresses, raise `GEMINI_MEDIA_RESOLUTION` and/or `GEMINI_THINKING_LEVEL` and rerun the same workload.
 - Use `win-arm64` in the helper path on ARM64.
 - `AGENT_ICE_SERVERS=[]` is for same-machine use only. Remote consoles need HTTPS and appropriate STUN/TURN configuration.
 - Keep `AGENT_REQUIRE_APPROVAL=true` initially. A same-PC successful click while controlling another foreground app may be impossible because focusing the browser invalidates the hash. Use a properly deployed second-device console for approved control. If you temporarily disable approval for a harmless controlled demo, you explicitly accept that no approval gate exists; otherwise mark successful same-PC clicking as untested.
@@ -301,6 +302,8 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 | Test | Procedure | Pass evidence |
 | --- | --- | --- |
 | Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact target command, such as “Click the One button.” | Correct interim/final transcript; complete command for the exact ID; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
+| Gemini 3 LOW/thinking quality | Run the same representative harmless tasks with the automatic LOW media and model-gated thinking settings. Inspect provider errors and export token usage. Raise resolution/thinking with the environment overrides if quality regresses, then repeat. | No schema/thinking/media HTTP 400; exact target IDs are selected; record task success and wrong clicks. Request-body tests alone are not a pass. |
+| Duplicate-click suppression | Issue one finalized harmless command and let its click change the UI through v2/v3. Include a legitimate different-target next step, then a revised intent if same-target reuse is required. | The acknowledged target is not physically clicked again under the same intent; any repeated model command increments `commandsDuplicate`; a different next-step target still works; a revised intent rearms it. Any unintended physical repeat fails. |
 | Concurrent loops | Watch capture counters during inference/execution and repeat while speaking and changing the harmless UI. | Capture continues during model/action work; events show independent frame/intent/infer/execute activity; exports contain raw timings. |
 | 30 FPS vs ~2 FPS | Export at start/end of a timed 30-second changing-UI workload. | Calculate encoded FPS from counter delta/time and inference starts delta/time. Report actual FPS; inference starts must not exceed the 500 ms minimum-interval policy. Idle inference is not expected to run continuously at 2 FPS. |
 | Latest-frame backpressure | During a slow model response, continually change the harmless UI. | `framesCoalesced` increases, newest UI version is used, old work is cancelled/fenced, and no stale action is acknowledged. |
@@ -391,7 +394,8 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | Pairing rejected/busy | Use the exact current code, restart after `.env` changes, and disconnect the other console. |
 | Smoke connection wait times out | Disconnect/close every manual Real agent tab and restart the host to clear a previous peer. Verify the pairing code and both health endpoints. The updated smoke prints the red error banner and event tail instead of hiding them. If the banner says WebRTC/control-channel timeout, test ICE/STUN next. |
 | WebRTC timeout | Same PC: use empty ICE servers and `AGENT_TEST_STUN=off`. Remote: HTTPS plus correct STUN/TURN/firewall configuration is required. |
-| Gemini error | Verify key, billing, model name/availability, region, and whether the model supports the configured thinking budget. |
+| Gemini error | Verify key, billing, model name/availability, region, and support for the configured `thinkingLevel`/`mediaResolution`. Unknown Gemini 3 aliases receive no automatic thinking field; thinking-level overrides are accepted only for Gemini 3.x. |
+| Repeated click | Inspect `commandsDuplicate` and the intent revision. The same acknowledged target is blocked under one finalized intent; use a revised intent for an intentional same-target repeat. Different next-step targets remain allowed. |
 | Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. |
 | Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
 | Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |

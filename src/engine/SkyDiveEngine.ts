@@ -78,6 +78,8 @@ export class SkyDiveEngine {
   private lastInferenceAt = Number.NEGATIVE_INFINITY;
   private eventId = 0;
   private done: Promise<void> | null = null;
+  private completedClickRevision = -1;
+  private readonly completedClickTargets = new Set<string>();
 
   constructor(private readonly options: EngineOptions) {
     this.now = options.now ?? monotonicNow;
@@ -356,6 +358,22 @@ export class SkyDiveEngine {
     };
   }
 
+  private isDuplicateClick(command: Command): boolean {
+    return command.type === 'click'
+      && Boolean(command.target)
+      && command.intentRevision === this.completedClickRevision
+      && this.completedClickTargets.has(command.target!);
+  }
+
+  private recordCompletedClick(command: Command): void {
+    if (command.type !== 'click' || !command.target) return;
+    if (command.intentRevision !== this.completedClickRevision) {
+      this.completedClickRevision = command.intentRevision;
+      this.completedClickTargets.clear();
+    }
+    this.completedClickTargets.add(command.target);
+  }
+
   private async execute(): Promise<void> {
     for await (const command of this.actionQueue) {
       if (!this.running) break;
@@ -366,6 +384,19 @@ export class SkyDiveEngine {
       if (staleReason) {
         this.stats.commandsStale += 1;
         this.emit('drop', `stale ${command.type} dropped · ${staleReason}`, 'warning');
+        continue;
+      }
+
+      // A click can change UI v1 → v2 and wake another inference for the same
+      // final intent. Do not repeat that successful target; different targets
+      // still allow multi-step plans, and a new intent revision rearms clicks.
+      if (this.isDuplicateClick(command)) {
+        this.stats.commandsDuplicate += 1;
+        this.emit(
+          'drop',
+          `duplicate click dropped · ${command.target} already completed for intent #${command.intentRevision}`,
+          'warning',
+        );
         continue;
       }
 
@@ -394,6 +425,7 @@ export class SkyDiveEngine {
           this.emit('drop', 'post-execution fence · intent epoch changed', 'warning');
           continue;
         }
+        this.recordCompletedClick(command);
         this.stats.commandsExecuted += 1;
         if (command.frameSensitive !== false) {
           // For a multi-step task, measure from the latest stimulus (the new UI

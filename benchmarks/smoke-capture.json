@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "completedAt": "2026-12-18T14:51:19.641Z",
+  "completedAt": "2026-12-19T09:04:24.818Z",
   "node": "v20.20.2",
   "chromium": "155.0.8059.12",
   "baseURL": "http://127.0.0.1:3000",
@@ -8,13 +8,13 @@
   "captureRequested": true,
   "status": "capturing",
   "capture": {
-    "framesCaptured": 27,
-    "framesEncoded": 26,
-    "framesDropped": 5,
-    "audioPackets": 18,
+    "framesCaptured": 26,
+    "framesEncoded": 25,
+    "framesDropped": 6,
+    "audioPackets": 17,
     "audioDropped": 0
   },
-  "engineMetrics": "Inference 1Cancelled 0Executed 1Stale 0Tokens —Intent→click p95 — · n=0",
+  "engineMetrics": "Inference 1Cancelled 0Executed 1Stale 0Duplicate 0Tokens —Intent→click p95 — · n=0",
   "diagnosticsActionTimings": 1,
   "diagnosticsIceOmitted": true,
   "diagnosticsSensitiveKeysOmitted": true,

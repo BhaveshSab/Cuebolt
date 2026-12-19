@@ -3,7 +3,47 @@ import assert from 'node:assert/strict';
 import { decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES } from '../src/shared/realProtocol';
 import type { IntentState, ScreenFrame } from '../src/engine/types';
 import { DeepgramStt } from './DeepgramStt';
-import { CommandStreamParser, GeminiModelAdapter, parseCommand, readSse } from './GeminiModelAdapter';
+import { CommandStreamParser, GeminiModelAdapter, isGemini3Model, parseCommand, readSse, type GeminiAdapterOptions } from './GeminiModelAdapter';
+
+async function captureGeminiRequest(options: Partial<GeminiAdapterOptions> = {}): Promise<any> {
+  let requestBody: any;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    requestBody = JSON.parse(String(init?.body));
+    return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test-key',
+    model: 'gemini-3.6-flash',
+    ...options,
+    fetchImpl,
+  });
+  const frame: ScreenFrame = {
+    frameId: 1,
+    capturedAt: Date.now(),
+    uiVersion: 1,
+    semanticHash: 'hash',
+    scene: {
+      name: 'test',
+      title: 'Test',
+      elements: [
+        { id: 'deploy-button', label: 'Deploy', kind: 'button', enabled: true, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } },
+        { id: 'alerts-toggle', label: 'Alerts', kind: 'toggle', enabled: true, rect: { x: 0.1, y: 0.3, width: 0.2, height: 0.1 } },
+        { id: 'memory-key', label: 'Memory key', kind: 'button', enabled: false, rect: { x: 0.1, y: 0.5, width: 0.2, height: 0.1 } },
+        { id: 'memory-input', label: 'Memory', kind: 'input', enabled: true, rect: { x: 0.1, y: 0.6, width: 0.2, height: 0.1 } },
+        { id: 'layout-pane', label: '', kind: 'card', enabled: true, rect: { x: 0, y: 0, width: 1, height: 1 } },
+        { id: 'unknown-kind', label: 'Unknown', enabled: true, rect: { x: 0.1, y: 0.7, width: 0.2, height: 0.1 } },
+        { id: 'empty-button', label: 'Empty', kind: 'button', enabled: true, rect: { x: 0.1, y: 0.8, width: 0, height: 0.1 } },
+      ],
+    },
+    media: { width: 1, height: 1, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const intent: IntentState = { text: 'Deploy', final: true, revision: 1, updatedAt: Date.now() };
+  for await (const _event of adapter.stream({ frame, intent, signal: new AbortController().signal })) {
+    // Drain the empty mocked stream after capturing its request.
+  }
+  assert.ok(requestBody, 'fetch should receive a request body');
+  return requestBody;
+}
 
 test('frame packets round-trip binary JPEG and reject inconsistent lengths', () => {
   const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
@@ -85,7 +125,7 @@ test('Gemini adapter converts inline media and emits only complete parsed comman
     capturedAt: Date.now(),
     uiVersion: 1,
     semanticHash: 'hash',
-    scene: { name: 'test', title: 'Test', elements: [{ id: 'deploy-button', label: 'Deploy', rect: { x: 0, y: 0, width: 1, height: 1 } }] },
+    scene: { name: 'test', title: 'Test', elements: [{ id: 'deploy-button', label: 'Deploy', kind: 'button', rect: { x: 0, y: 0, width: 1, height: 1 } }] },
     media: { width: 1, height: 1, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
   };
   const intent: IntentState = { text: 'Deploy', final: true, revision: 1, updatedAt: Date.now() };
@@ -98,6 +138,65 @@ test('Gemini adapter converts inline media and emits only complete parsed comman
   assert.equal(requestBody.cachedContent, 'cachedContents/test');
   assert.equal(requestBody.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
   assert.equal(requestBody.contents[0].parts[1].inlineData.data, 'AQID');
+});
+
+test('Gemini 3 defaults to low media and capability-aware thinking without a legacy budget', async () => {
+  assert.equal(isGemini3Model('models/gemini-3.6-flash'), true);
+  assert.equal(isGemini3Model('gemini-3-pro-preview'), true);
+  assert.equal(isGemini3Model('gemini-30-flash'), false);
+  assert.equal(isGemini3Model('gemini-2.5-flash'), false);
+
+  const minimal = await captureGeminiRequest({ model: 'models/gemini-3.6-flash', thinkingBudget: 0 });
+  assert.equal(minimal.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+  assert.deepEqual(minimal.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+  assert.equal('thinkingBudget' in minimal.generationConfig.thinkingConfig, false);
+
+  const noMinimal = await captureGeminiRequest({ model: 'gemini-3.8-flash', thinkingBudget: 0 });
+  assert.equal(noMinimal.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+  assert.deepEqual(noMinimal.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+
+  const pro = await captureGeminiRequest({ model: 'gemini-3-pro-preview', thinkingBudget: 0 });
+  assert.deepEqual(pro.generationConfig.thinkingConfig, { thinkingLevel: 'LOW' });
+
+  const unknown = await captureGeminiRequest({ model: 'gemini-3-unlisted-alias', thinkingBudget: 0 });
+  assert.equal(unknown.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+  assert.equal('thinkingConfig' in unknown.generationConfig, false, 'unknown aliases get no undocumented thinking default or legacy budget');
+});
+
+test('Gemini overrides never combine thinkingLevel with thinkingBudget', async () => {
+  const overridden = await captureGeminiRequest({
+    model: 'gemini-3.6-flash',
+    thinkingBudget: 0,
+    thinkingLevel: 'HIGH',
+    mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+  });
+  assert.equal(overridden.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_HIGH');
+  assert.deepEqual(overridden.generationConfig.thinkingConfig, { thinkingLevel: 'HIGH' });
+
+  const legacy = await captureGeminiRequest({ model: 'gemini-2.5-flash', thinkingBudget: 0 });
+  assert.equal('mediaResolution' in legacy.generationConfig, false);
+  assert.deepEqual(legacy.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+  assert.throws(
+    () => new GeminiModelAdapter({ apiKey: 'test-key', model: 'gemini-2.5-flash', thinkingLevel: 'LOW' }),
+    /requires a Gemini 3\.x model/,
+    'the API rejects thinkingLevel on earlier models, so the adapter must not send it',
+  );
+});
+
+test('Gemini prompt sends only enabled actionable targets and no pixel bounds', async () => {
+  const body = await captureGeminiRequest();
+  const promptText = body.contents[0].parts[0].text as string;
+  const prompt = JSON.parse(promptText);
+  assert.deepEqual(prompt.targets, [
+    { id: 'deploy-button', label: 'Deploy', kind: 'button' },
+    { id: 'alerts-toggle', label: 'Alerts', kind: 'toggle' },
+  ]);
+  assert.equal(promptText.includes('normalizedBounds'), false);
+  assert.equal(promptText.includes('memory-key'), false);
+  assert.equal(promptText.includes('memory-input'), false);
+  assert.equal(promptText.includes('layout-pane'), false);
+  assert.equal(promptText.includes('unknown-kind'), false);
+  assert.equal(promptText.includes('empty-button'), false);
 });
 
 test('Deepgram keeps interim text non-executable and deduplicates utterance finals', () => {

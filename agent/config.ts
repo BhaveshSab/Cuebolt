@@ -1,5 +1,14 @@
 import 'dotenv/config';
 import { existsSync } from 'node:fs';
+import type { GeminiMediaResolution, GeminiThinkingLevel } from './GeminiModelAdapter';
+
+const THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'];
+const MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = [
+  'MEDIA_RESOLUTION_UNSPECIFIED',
+  'MEDIA_RESOLUTION_LOW',
+  'MEDIA_RESOLUTION_MEDIUM',
+  'MEDIA_RESOLUTION_HIGH',
+];
 
 function bool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
@@ -9,6 +18,13 @@ function bool(value: string | undefined, fallback: boolean): boolean {
 function number(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function enumValue<T extends string>(value: string | undefined, allowed: readonly T[], name: string): T | undefined {
+  const normalized = value?.trim().toUpperCase();
+  if (!normalized) return undefined;
+  if (!allowed.includes(normalized as T)) throw new Error(`${name} must be one of: ${allowed.join(', ')}`);
+  return normalized as T;
 }
 
 export interface AgentConfig {
@@ -23,6 +39,8 @@ export interface AgentConfig {
     model: string;
     cachedContent?: string;
     thinkingBudget?: number;
+    thinkingLevel?: GeminiThinkingLevel;
+    mediaResolution?: GeminiMediaResolution;
     baseUrl: string;
   };
   deepgram: {
@@ -76,6 +94,8 @@ export function loadConfig(): AgentConfig {
       thinkingBudget: process.env.GEMINI_THINKING_BUDGET === undefined
         ? undefined
         : number(process.env.GEMINI_THINKING_BUDGET, 0),
+      thinkingLevel: enumValue(process.env.GEMINI_THINKING_LEVEL, THINKING_LEVELS, 'GEMINI_THINKING_LEVEL'),
+      mediaResolution: enumValue(process.env.GEMINI_MEDIA_RESOLUTION, MEDIA_RESOLUTIONS, 'GEMINI_MEDIA_RESOLUTION'),
       baseUrl: (process.env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com').replace(/\/$/, ''),
     },
     deepgram: {

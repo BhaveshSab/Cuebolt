@@ -50,13 +50,25 @@ POST /v1beta/models/{model}:streamGenerateContent?alt=sse
 x-goog-api-key: <server-side key>
 ```
 
-The request contains a stable system prompt, JSON instruction/target context, and base64 `inlineData` JPEG. It supports an existing `cachedContent` resource and optional `thinkingBudget`; it does not create or refresh caches. Fetch receives the engine `AbortSignal`, so superseded inference cancels the HTTP request.
+The request contains a stable system prompt, JSON instruction/target context, and base64 `inlineData` JPEG. Only enabled, positive-area `button`/`toggle` elements are serialized, with exact `id`, `label`, and `kind`. Disabled controls, inputs, generic/empty layout panes, unknown kinds, zero-area elements, and normalized bounds are omitted. UI Automation remains authoritative for target resolution and coordinates. The adapter supports an existing `cachedContent` resource; it does not create or refresh caches. Fetch receives the engine `AbortSignal`, so superseded inference cancels the HTTP request.
+
+Gemini 3 requests default to global `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`. Thinking defaults are exact-model gated rather than blindly applying `MINIMAL` to every 3.x model:
+
+| Gemini 3 model IDs | Automatic `thinkingLevel` |
+| --- | --- |
+| `gemini-3.6-flash`, `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3.1-flash-lite-image`, `gemini-3-flash-preview` | `MINIMAL` |
+| `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `gemini-3-pro-preview` | `LOW` |
+| Unlisted/future aliases | No automatic thinking field; configure an override only after checking that model's documentation |
+
+`GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` override these defaults. The thinking-level override is accepted only for Gemini 3.x models and rejected for other families. `thinkingBudget` remains available for older models, is never sent for Gemini 3, and is never combined with `thinkingLevel`. The global media field/enums and thinking field/enums were checked against Google's [GenerateContent OpenAPI schema](https://aistudio.google.com/api-reference/generate-content.openapi.json); model support comes from the official [thinking guide](https://aistudio.google.com/docs/thinking?generate-content=true) and [media-resolution guide](https://aistudio.google.com/docs/media-resolution?generate-content=true).
 
 The incremental parser handles arbitrary SSE/chunk boundaries and fragmented/pretty JSON objects. It emits a command only after a complete object parses and passes schema checks. Spatial commands are forcibly frame-sensitive even if model output says otherwise. Usage metadata is forwarded when supplied.
 
-The live prompt currently offers only `click`, `wait`, and `snapshot`-equivalent `screenshot` actions. Other parsed contract types are rejected by the native executor. Screen text and pixels are treated as untrusted data, not instructions. This prompt discipline is not a security boundary; allowlists and native validation remain authoritative.
+The live prompt offers only `click`, `wait`, and `snapshot`-equivalent `screenshot` actions. Other parsed contract types are rejected by the native executor. Screen text and pixels are treated as untrusted data, not instructions. Prompt filtering is not a security boundary; allowlists and native validation remain authoritative.
 
-**Validation:** deterministic mocked SSE/media/parser tests pass. No live Gemini request was made because no credential was supplied. Browser dry-run evidence is saved separately in `benchmarks/smoke-typed.json` and `benchmarks/smoke-capture.json`; it does not exercise Gemini.
+After an executor acknowledges a click, the engine records its target for that intent revision. A fresh-UI inference that requests the same target again is dropped and counted as `commandsDuplicate`; different targets remain available for multi-step tasks, failed clicks are not remembered, and a revised intent rearms the target. This intentionally means an intentional same-target repeat requires a new finalized intent. UI-triggered inference itself is not globally disabled.
+
+**Validation:** deterministic mocked request-body/SSE/media/parser tests and virtual repeat/multi-step regressions pass. No live Gemini request was made because no credential was supplied. LOW resolution and MINIMAL/LOW thinking still require on-PC provider-acceptance, task-quality, wrong-click, and latency validation. Browser dry-run evidence is saved separately in `benchmarks/smoke-typed.json` and `benchmarks/smoke-capture.json`; it does not exercise Gemini.
 
 ## 4. Deepgram adapter
 

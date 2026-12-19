@@ -4,6 +4,8 @@ Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce ev
 
 > **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. Provider stream timing fields and mocked transport tests exist, but there is **not** a validated real same-model sequential benchmark or on-device provider/native acceptance run. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark or mocked request tests.
 
+**Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at `https://github.com/BhaveshSab/Skydive.git`. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
+
 ## 0. Safety and test setup
 
 1. Use a dedicated test desktop/user session with no private notifications, credentials, payment pages, messages, or sensitive files visible.
@@ -48,14 +50,17 @@ Save this output with the final findings, along with display scaling, monitor co
 
 ## 2. Put the project on the PC
 
-Extract the clean project ZIP to `C:\skydive`, or copy an existing checkout there. The ZIP intentionally excludes `.env`, `node_modules`, build caches, and published binaries.
+Clone the published checkpoint to `C:\skydive` (recommended), then record the actual HEAD rather than assuming it:
 
 ```powershell
+git clone https://github.com/BhaveshSab/Skydive.git C:\skydive
 Set-Location C:\skydive
+git rev-parse HEAD
+git status --short
 npm ci
 ```
 
-Do not copy another machine’s `.env` or provider keys.
+Record the checked-out commit with every result; a newer checkout is acceptable only if you rerun every applicable check against that exact HEAD. If you already have a checkout, inspect `git status --short` and `git remote -v` first and do not overwrite local work with a clean/reset command. Do not copy another machine’s `.env`, provider keys, `node_modules`, caches, or published binaries.
 
 ## 3. Run automated checks
 
@@ -70,10 +75,10 @@ npm run agent:test:webrtc
 Expected when all applicable checks pass on Windows:
 
 - Build succeeds.
-- Engine/routing/perception: **21 passed**.
-- Agent suite: **39 total; 32 passed and 7 skipped**. The seven skipped tests use the POSIX fake-helper fixture; real Windows helper checks are the manual steps below. Record actual counts rather than assuming them.
+- Engine/routing/perception: **22 passed**.
+- Agent suite: **41 total; 34 passed and 7 skipped** on Windows. The seven skipped tests use the POSIX fake-helper fixture; the dry-run executor fence test still runs. Real Windows helper checks are the manual steps below. Record actual counts rather than assuming them.
 - Local Node WebRTC: **1 passed** when host ICE candidates work.
-- Total across those commands: **57 passed, 7 skipped** if every applicable test passes. The latest Linux checkpoint instead ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC) with default STUN.
+- Total across those commands: **57 passed, 7 skipped** if every applicable test passes (22 engine + 34 agent + 1 WebRTC passed; 7 agent tests skipped). The latest Linux checkpoint instead ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC) with default STUN.
 
 If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
 
@@ -311,9 +316,11 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 | Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact labeled target command. | Correct interim/final transcript; complete command for the exact compact ID; trusted mapping to the original allowlisted UIA identity; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
 | Gemini 3 LOW/thinking quality | Run the same representative harmless tasks with the automatic LOW media and model-gated thinking settings. Inspect provider errors and export token usage. Raise resolution/thinking with the environment overrides if quality regresses, then repeat. | No schema/thinking/media HTTP 400; exact compact IDs map to the intended original identities; record task success and wrong clicks. Request-body tests alone are not a pass. |
 | Duplicate-click suppression | Issue one finalized harmless command and let its click change the UI through v2/v3. Include a legitimate different-target next step, then a distinct final utterance if same-text/same-target reuse is required. | The acknowledged target is not physically clicked again under the same intent; any repeated model command increments `commandsDuplicate`; a different next-step target still works; a distinct final utterance ID rearms it. Repeated provider IDs/segments remain suppressed. Any unintended physical repeat fails. |
+| Repeated STT finals | Using a harmless reversible control, speak the same labeled command as two intentional utterances and observe the transcript/intent revisions. Retain the mocked repeated-segment and array/scalar `channel_index` tests. | Distinct accepted final IDs and timed stream positions can create separate intent epochs; repeated provider segment identities do not append or emit twice. Untimed messages retain the conservative legacy fallback. Only the intended physical clicks occur. |
 | Concurrent loops | Watch capture counters during inference/execution and repeat while speaking and changing the harmless UI. | Capture continues during model/action work; events show independent frame/intent/infer/execute activity; exports contain raw timings. |
+| Local fast-path and fallback | On the PC, issue only a unique, harmless direct-label command and inspect `routes`/`providerRequests`. Use the automated one-slot action-queue regression for the deliberate drop case; do not flood a live queue with unsafe commands. | A confident local click uses `fast-path` through the same intent/UI/hash/allowlist/native fences. A failed or dropped attempt becomes eligible for provider fallback instead of an immediate local retry; the automated regression covers the single-wakeup path. On the PC, record `durationMs`, actual provider-request count, duplicates, and visible outcome, and fail any continuing retry loop or unintended click. |
 | 30 FPS vs ~2 FPS | Export at start/end of a timed 30-second changing-UI workload. | Calculate encoded FPS from counter delta/time and inference starts delta/time. Report actual FPS; inference starts must not exceed the 500 ms minimum-interval policy. Idle inference is not expected to run continuously at 2 FPS. |
-| Latest-frame backpressure | During a slow model response, continually change the harmless UI. | `framesCoalesced` increases, newest UI version is used, old work is cancelled/fenced, and no stale action is acknowledged. |
+| Latest-frame backpressure | During a slow model response, continually change the harmless UI. | `framesCoalesced` increases, newest UI version is used, old work is cancelled/fenced, and no stale action is acknowledged. Automated regressions also require both `uiVersion` and `semanticHash` for candidate-cache reuse, so a same-hash/new-version frame cannot reuse stale candidates. |
 | Stale-coordinate rejection | After a command is generated but before execution/approval, move, resize, hide, or switch the target. | Stale/drop event increments and no visible click occurs. The zero-hash native test above must also pass. |
 | Mid-sentence barge-in | Allowlist two harmless, distinctly labeled controls. Start the first labeled command, then interrupt before endpoint with the second. Repeat at least 10 times. | Old inference/intent epoch is cancelled; only the final target is acted on. Any old-target click is a failure. |
 | Idle inference control | Leave the target static and the room quiet for 60 seconds after an action. Export before/after. | `inferencesStarted` and Gemini token usage do not increase. Capture may continue; background noise that creates real intent must be reported. |
@@ -321,7 +328,7 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 | Approval and rejection | With approval enabled, reject once; then change the UI before approving another. | Rejection causes no input; changed UI causes a stale drop. Successful approval requires a stable target/foreground setup. |
 | Disconnect/startup race | Disconnect immediately after Share/Connect during provider/native initialization; reconnect. Repeat 10 times. | Capture stops, runtime stops, no action occurs after disconnect, and reconnection works. |
 | DPI and monitors | Repeat successful and stale tests at different display scaling and on each available monitor. | Record scaling/monitor/coordinates and visible outcome. Any wrong click fails this test. |
-| Action coverage | Check the commands you need against the implementation. | Only allowlisted id-based click/wait/screenshot execute. Typing/key/hotkey/scroll/double-click/right-click/coordinate requirements are **BLOCKED** and fail closed at execution. |
+| Action coverage | Check the commands you need against the implementation. | Only allowlisted id-based click/wait/screenshot execute. Native and dry-run `execute()` repeat schema/target validation even when called directly. Typing/key/hotkey/scroll/double-click/right-click/coordinate requirements are **BLOCKED** and fail closed without a native request or successful action receipt. |
 
 ## 8. Measure real concurrent latency
 
@@ -374,6 +381,14 @@ The existing ignored `.cache/latency-check-summary.json` is earlier evidence, no
 
 The percentile method is nearest-rank: `sorted[ceil(p/100 × N) − 1]`. The latency target passes only when the **real concurrent p95 is < 1,000 ms** under the agreed workload and the reported task-quality results are acceptable. `targetUnder1000Ms` in the JSON covers only this concurrent latency check, not the whole assignment. Task-success rate is successful trials / all trials; wrong-click rate is wrong physical clicks / all attempted physical clicks. Meet the challenge’s predeclared quality thresholds—do not invent one after seeing results—and any wrong click in a safety test fails that test.
 
+Also evaluate the separate route/provider gates instead of hiding them inside the aggregate percentile:
+
+- Local fast-path actions must meet the predeclared **< 80 ms** local-action gate; report sample count and `routes[].durationMs` alongside end-to-end action timings.
+- Gemini-routed actions have their own **p95 < 1,000 ms** gate; do not let fast local clicks mask a slow provider route.
+- Inspect per-request provider-native `candidatesTokenCount` and `thoughtsTokenCount`; the stated acceptance gates are **candidates <= 30** and **thoughts = 0**. `includeThoughts: false` or MINIMAL thinking alone does not prove zero raw thinking tokens.
+- Engine `commandsDuplicate` must remain **0** in the accepted workload; investigate every unintended repeat rather than filtering it out of latency samples.
+- Measure dense-scene prompt-token behavior against the predeclared flatness criterion. The 40–60 element cap and mocked prompt bodies do not prove live prompt-token flatness.
+
 To localize a slow trial, use each raw action timing:
 
 ```text
@@ -388,6 +403,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 
 - **Real same-model sequential baseline:** only the scripted sequential benchmark exists. A real mode must wait for the full model stream before execution and use the same live model/frame/intent/executor, with alternating concurrent/sequential order and raw results. Do not compare live concurrent results with the simulated sequential number.
 - **Rigorous live full-stream timing:** command/action and provider `streamCompletedAt` fields exist and are mocked-test covered. The timestamp is exported only for successful EOF/parser completion, not aborts/errors/early termination. No real provider run has validated execution-before-stream-end behavior; do not claim it from timestamps alone.
+- **Route-specific latency, token, and quality gates:** local <80 ms, Gemini-routed p95 <1,000 ms, candidates <=30, thoughts = 0, duplicates = 0, sustained FPS, and dense prompt-token flatness still require representative on-PC evidence. Mocked requests, microbenchmarks, and the simulated paired benchmark cannot close them.
 - **Typing, keyboard, hotkeys, scrolling, double-click, right-click, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted id-based click/wait/screenshot are accepted, and diagnostic parser drafts do not change that boundary.
 - **Atomic pixels/accessibility:** browser JPEG and native UI Automation are separate producers. Record this limitation; timestamp-matched capture remains engineering work.
 - **Redaction, human/input arbitration, durable audit, and post-action task verification:** not implemented. Manual outcome labels are required for this evaluation.
@@ -405,7 +421,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | WebRTC timeout | Same PC: use empty ICE servers and `AGENT_TEST_STUN=off`. Remote: HTTPS plus correct STUN/TURN/firewall configuration is required. |
 | Gemini error | Verify key, billing, model name/availability, region, and support for the configured `thinkingLevel`/`mediaResolution`. Unknown Gemini 3 aliases receive no automatic thinking field; thinking-level overrides are accepted only for Gemini 3.x. |
 | Repeated click | Inspect `commandsDuplicate`, the intent revision, and final utterance identity. The same acknowledged target is blocked under one finalized intent; use a distinct accepted final utterance for an intentional same-text/same-target repeat. Duplicate provider IDs/segments stay suppressed, and different next-step targets remain allowed. |
-| Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. |
+| Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. Timed result identities use stream `start` plus scalar/array `channel_index`; identical text at a new stream position can be intentional, while untimed messages use the conservative legacy fallback. |
 | Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
 | Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |
 | Summarizer finds no files | Use newly exported `skydive-diagnostics-v1` files, check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
@@ -413,43 +429,45 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 
 ## 11. Local demo, source, findings, and repository gate
 
-The local source and findings are present in this workspace. Repository publication and fresh-clone verification must be recorded separately. On your PC, after the applicable tests above:
+The source, tests, and findings are already published at `https://github.com/BhaveshSab/Skydive.git`. **Do not run `git init` or create a replacement repository.** Publication does not prove fresh-clone or Windows acceptance; record those separately. On your PC, after the applicable tests above:
 
 1. Confirm the local demo: dry-run host and Vite start, **Live lab** works, **Real agent** completes the typed dry-run smoke, and the README/runbook paths exist.
-2. Confirm `README.md`, `docs/FINDINGS.md`, `docs/VALIDATION.md`, `docs/ADAPTERS.md`, `docs/WINDOWS-RUNBOOK.md`, source, tests, and raw evidence are present. Findings must list failures and unrun conditions, not only passes.
-3. From `C:\skydive`, inspect and create the repository:
+2. Confirm `README.md`, `docs/FINDINGS.md`, `docs/VALIDATION.md`, `docs/ADAPTERS.md`, `docs/WINDOWS-RUNBOOK.md`, source, and tests are present. Findings must list failures and unrun conditions, not only passes. Save raw evidence in the ignored evidence paths or outside the checkout; do not assume a clean clone contains your local raw results.
+3. From `C:\skydive`, inspect the **existing** repository and its tracked content:
 
    ```powershell
    git status --short
-   git check-ignore -v .env benchmarks\diagnostics
-   git init
-   git add .
+   git remote -v
+   git rev-parse HEAD
+   git ls-remote origin refs/heads/main
+   git check-ignore -v .env benchmarks\diagnostics benchmarks\outcomes.csv
    git ls-files .env benchmarks\diagnostics benchmarks\outcomes.csv
-   git grep --cached -n -I -E 'GEMINI_API_KEY|DEEPGRAM_API_KEY|AGENT_PAIRING_CODE' -- .
-   git diff --cached --stat
+   git ls-files benchmarks
+   git grep -n -I -E 'GEMINI_API_KEY|DEEPGRAM_API_KEY|AGENT_PAIRING_CODE' -- .env.example README.md docs
    ```
 
-   The two `ls-files` paths must produce no output. Review the `grep` output: only empty/placeholder examples in `.env.example` are acceptable. Also review the staged diff for transcripts, UI text, screenshots, keys, tokens, and personal data. Raw diagnostics, screenshots, `.env`, `node_modules`, and native publish outputs must not be staged.
+   The sensitive-path `ls-files` command must produce no output. Review `git ls-files benchmarks` and any untracked files shown by `git status --short`: generated Windows native/smoke JSON, real summaries, diagnostics, screenshots, transcripts, `.env`, keys, tokens, and personal data must not be staged or committed. Review the `grep` output; only empty/placeholder examples are acceptable. Some generated summary filenames are not automatically ignored, so **never use `git add .`**.
 
-4. Commit and push only after that review:
+4. Preserve the existing remote and stage selectively only if you intentionally change source/docs:
 
    ```powershell
-   git config user.name "Your Name"
-   git config user.email "your-email@example.com"
-   git commit -m "Add Skydive prototype and validation runbook"
-   git branch -M main
-   git remote add origin https://github.com/<owner>/<repository>.git
-   git push -u origin main
+   git diff --check
+   git diff --stat
    git status --short
+   git add -- README.md docs/WINDOWS-RUNBOOK.md  # example only; substitute your intentional paths
+   git diff --cached --check
+   git diff --cached --stat
+   git diff --cached
    ```
 
-   Replace the placeholder remote with your real repository URL. If the remote already exists, inspect it with `git remote -v` and use `git remote set-url origin <real-url>` rather than adding a duplicate.
+   Review the complete staged diff for credentials and raw evidence before any commit. If there are no intentional source/doc changes, skip staging and continue to the fresh-clone gate. Do not commit generated evidence merely to make `git status` clean.
 
-5. Fresh-clone gate:
+5. Fresh-clone gate using the published repository:
 
    ```powershell
-   git clone https://github.com/<owner>/<repository>.git C:\skydive-fresh
+   git clone https://github.com/BhaveshSab/Skydive.git C:\skydive-fresh
    Set-Location C:\skydive-fresh
+   git rev-parse HEAD
    npm ci
    npm run build
    npm test
@@ -458,14 +476,14 @@ The local source and findings are present in this workspace. Repository publicat
    npm run agent:test:webrtc
    ```
 
-**Repository pass:** the push and fresh clone succeed; the fresh build/tests match the expected Windows counts; documentation and findings are present; no secrets/raw sensitive evidence are tracked; and `git status --short` is empty after commit. A local ZIP or source folder alone does not pass a required public-repository gate.
+**Repository pass:** the intended HEAD is pushed and cloned successfully; the fresh build/tests match the expected Windows counts for that HEAD; documentation and findings are present; no secrets/raw sensitive evidence are tracked; and the source checkout has no unintended staged changes. A push alone, local ZIP, or source folder does not pass the fresh-clone gate.
 
 ## 12. Final submission evidence
 
 Include:
 
-- Exact Windows/hardware/browser/provider/network environment.
-- Automated command output and expected Windows skip explanation.
+- Exact tested `git rev-parse HEAD`, repository URL, Windows/hardware/browser/provider/network environment.
+- Automated command output and the expected **22 engine passed; 34 agent passed / 7 skipped; 1 WebRTC passed** Windows explanation, replaced by actual counts if different.
 - Dry-run smoke JSON and physical-device observations.
 - Native `protocol: 1` ping, snapshot, zero-hash stale-rejection, allowlist-rejection, and harmless-click JSON plus visible-outcome notes.
 - Live diagnostics exports and manual task-outcome/wrong-click CSV.

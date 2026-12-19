@@ -250,7 +250,7 @@ test('Vertex regional URL, publisher path, auth, and Priority headers stay on of
   assert.equal(isOfficialVertexHostname('aiplatform.example.com'), false);
   let requestUrl: URL | undefined;
   let requestHeaders: Headers | undefined;
-  await captureGeminiRequest({
+  const vertexBody = await captureGeminiRequest({
     apiKey: '',
     accessToken: 'oauth-token',
     baseUrl: 'https://us-central1-aiplatform.googleapis.com',
@@ -269,6 +269,9 @@ test('Vertex regional URL, publisher path, auth, and Priority headers stay on of
   assert.equal(requestHeaders?.get('x-goog-api-key'), null);
   assert.equal(requestHeaders?.get('x-vertex-ai-llm-shared-request-type'), 'priority');
   assert.equal(requestHeaders?.get('x-vertex-ai-llm-request-type'), 'shared');
+  assert.equal(vertexBody.generationConfig.responseMimeType, 'application/json');
+  assert.ok(Array.isArray(vertexBody.generationConfig.responseSchema.anyOf));
+  assert.equal(vertexBody.generationConfig.responseFormat, undefined);
   await assert.rejects(
     captureGeminiRequest({ baseUrl: 'https://example.invalid', priorityPayGo: true }),
     /supported only by the official Vertex endpoint/,
@@ -288,6 +291,9 @@ test('Gemini overrides never combine thinkingLevel with thinkingBudget', async (
   const legacy = await captureGeminiRequest({ model: 'gemini-2.5-flash', thinkingBudget: 0 });
   assert.equal('mediaResolution' in legacy.generationConfig, false);
   assert.deepEqual(legacy.generationConfig.thinkingConfig, { thinkingBudget: 0, includeThoughts: false });
+  assert.equal(legacy.generationConfig.responseMimeType, undefined);
+  assert.equal(legacy.generationConfig.responseSchema, undefined);
+  assert.equal(legacy.generationConfig.responseFormat, undefined);
   assert.throws(
     () => new GeminiModelAdapter({ apiKey: 'test-key', model: 'gemini-2.5-flash', thinkingLevel: 'LOW' }),
     /requires a Gemini 3\.x model/,
@@ -464,6 +470,196 @@ test('compact universal schema parses diagnostic operations without trusting mod
   assert.equal(parseCommand({ op: 'hotkey', keys: ['Ctrl', 'L'] }, 2).type, 'hotkey');
   assert.equal(parseCommand({ op: 'need_vision' }, 3).type, 'need_vision');
   assert.throws(() => parseCommand({ op: 'shell', id: 1 }, 4), /allowlisted/);
+});
+
+test('Gemini 3 strict compact mapping rejects invented ordinals and unsupported fields', async (t) => {
+  const elements: ScreenFrame['scene']['elements'] = [
+    {
+      id: '12', compactId: 12, uiaId: 'native-alpha', label: 'Alpha', kind: 'button',
+      controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+      rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+    },
+    {
+      id: '37', compactId: 37, uiaId: 'native-beta', label: 'Beta', kind: 'button',
+      controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+      rect: { x: 0.5, y: 0.1, width: 0.2, height: 0.1 },
+    },
+  ];
+  const frame: ScreenFrame = {
+    frameId: 1, capturedAt: 1, uiVersion: 1, semanticHash: 'hash',
+    scene: {
+      name: 'generic', title: 'Generic', accessibility: 'ui-automation',
+      accessibilityTruncated: false, elements,
+    },
+    media: { width: 10, height: 10, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const intent: IntentState = { text: 'Alpha', final: true, revision: 1, updatedAt: 1 };
+  const responses = ['{"op":"click","id":12}', '{"op":"click","id":"37"}'];
+  const bodies: any[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    const text = responses.shift();
+    assert.ok(text, 'unexpected Gemini request');
+    const payload = { candidates: [{ content: { parts: [{ text }] } }] };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { status: 200 });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test', model: 'gemini-3.5-flash-lite',
+    allowedTargets: ['native-alpha', 'native-beta'], fetchImpl,
+  });
+  t.after(() => adapter.close());
+  const drain = async () => {
+    const events: any[] = [];
+    for await (const event of adapter.stream({ frame, intent, signal: new AbortController().signal })) {
+      events.push(event);
+    }
+    return events;
+  };
+
+  // Numeric and string JSON representations normalize only when the exact ID
+  // was emitted in this prompt. Native compact IDs need not be 1..N.
+  const numericEvents = await drain();
+  assert.equal(numericEvents.find((event) => event.type === 'command')?.command.target, '12');
+  const stringEvents = await drain();
+  assert.equal(stringEvents.find((event) => event.type === 'command')?.command.target, '37');
+
+  const invalidResponses: Array<[string, RegExp]> = [
+    ['{"op":"click","id":1}', /not present in this prompt/i],
+    ['{"op":"click","id":"2"}', /not present in this prompt/i],
+    ['{"op":"click","id":"native-alpha"}', /not present in this prompt/i],
+    ['{"op":"click","id":"12","xy":[10,20]}', /unsupported command field/i],
+    ['{"op":"click","id":"12","label":"Alpha"}', /unsupported command field/i],
+    ['{"type":"click","target":"12"}', /strict.*op/i],
+    ['{"op":"__proto__"}', /not allowlisted/i],
+  ];
+  for (const [text, error] of invalidResponses) {
+    responses.push(text);
+    const events: any[] = [];
+    let rejection: unknown;
+    try {
+      for await (const event of adapter.stream({ frame, intent, signal: new AbortController().signal })) {
+        events.push(event);
+      }
+    } catch (caught) {
+      rejection = caught;
+    }
+    assert.ok(rejection instanceof Error, text);
+    assert.match(rejection.message, error, text);
+    assert.equal(events.some((event) => event.type === 'command'), false, `${text} must not reach the engine`);
+  }
+
+  const body = bodies[0];
+  const prompt = body.contents[0].parts[0].text as string;
+  assert.match(prompt, /12\|btn\|Alpha/);
+  assert.match(prompt, /37\|btn\|Beta/);
+  assert.equal(prompt.includes('native-alpha'), false);
+  assert.equal(JSON.stringify(body.systemInstruction).includes('xy'), false);
+  assert.equal(body.generationConfig.responseSchema, undefined);
+  const format = body.generationConfig.responseFormat;
+  assert.equal(format.text.mimeType, 'APPLICATION_JSON');
+  const schema = format.text.schema;
+  assert.deepEqual(schema.anyOf.map((branch: any) => branch.properties.op.enum[0]), [
+    'click', 'wait', 'screenshot', 'need_vision',
+  ]);
+  const click = schema.anyOf[0];
+  assert.deepEqual([...click.properties.id.enum].sort(), ['12', '37']);
+  assert.deepEqual(click.required, ['op', 'id']);
+  for (const branch of schema.anyOf) assert.equal(branch.additionalProperties, false);
+
+  const mappedElements = elements.map((element, index) => ({
+    ...element,
+    id: index === 0 ? 'frame-alpha' : 'frame-beta',
+  }));
+  const mappedFrame: ScreenFrame = {
+    ...frame,
+    scene: { ...frame.scene, elements: mappedElements },
+  };
+  const mappedAdapter = new GeminiModelAdapter({
+    apiKey: 'test', model: 'gemini-3.5-flash-lite',
+    allowedTargets: ['native-alpha', 'native-beta'], fetchImpl,
+  });
+  t.after(() => mappedAdapter.close());
+  const drainMapped = async (currentFrame: ScreenFrame) => {
+    const mappedEvents: any[] = [];
+    for await (const event of mappedAdapter.stream({ frame: currentFrame, intent, signal: new AbortController().signal })) {
+      mappedEvents.push(event);
+    }
+    return mappedEvents;
+  };
+  responses.push('{"op":"click","id":"12"}');
+  const mappedEvents = await drainMapped(mappedFrame);
+  assert.equal(
+    mappedEvents.find((event) => event.type === 'command')?.command.target,
+    'frame-alpha',
+    'a separate compactId maps only to the unique executor frame identity',
+  );
+
+  const duplicateFrame: ScreenFrame = {
+    ...mappedFrame,
+    scene: {
+      ...mappedFrame.scene,
+      elements: [mappedElements[0], { ...mappedElements[1], compactId: 12 }],
+    },
+  };
+  responses.push('{"op":"click","id":"12"}');
+  await assert.rejects(drainMapped(duplicateFrame), /ambiguous/i);
+
+  const duplicateIdentityFrame: ScreenFrame = {
+    ...mappedFrame,
+    scene: {
+      ...mappedFrame.scene,
+      elements: [mappedElements[0], { ...mappedElements[1], uiaId: 'native-alpha' }],
+    },
+  };
+  responses.push('{"op":"click","id":"37"}');
+  await assert.rejects(drainMapped(duplicateIdentityFrame), /unique allowlisted UIA identity/i);
+});
+
+test('Gemini 3 strict mapping retains only exact legacy original-ID fallbacks', async (t) => {
+  const elements: ScreenFrame['scene']['elements'] = ['legacy-alpha', 'legacy-beta'].map((id, index) => ({
+    id, uiaId: id, label: index === 0 ? 'Alpha' : 'Beta', kind: 'button' as const,
+    controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+    rect: { x: index * 0.4 + 0.1, y: 0.1, width: 0.2, height: 0.1 },
+  }));
+  const frame: ScreenFrame = {
+    frameId: 1, capturedAt: 1, uiVersion: 1, semanticHash: 'hash',
+    scene: {
+      name: 'generic', title: 'Generic', accessibility: 'ui-automation',
+      accessibilityTruncated: false, elements,
+    },
+    media: { width: 10, height: 10, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const responses = ['{"op":"click","id":"legacy-beta"}', '{"op":"click","id":1}'];
+  const bodies: any[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    const text = responses.shift();
+    assert.ok(text, 'unexpected Gemini request');
+    const payload = { candidates: [{ content: { parts: [{ text }] } }] };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { status: 200 });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test', model: 'gemini-3.5-flash-lite',
+    allowedTargets: ['legacy-alpha', 'legacy-beta'], fetchImpl,
+  });
+  t.after(() => adapter.close());
+  const input = {
+    frame,
+    intent: { text: 'Beta', final: true, revision: 1, updatedAt: 1 },
+    signal: new AbortController().signal,
+  };
+  const events: any[] = [];
+  for await (const event of adapter.stream(input)) events.push(event);
+  assert.equal(events.find((event) => event.type === 'command')?.command.target, 'legacy-beta');
+  const click = bodies[0].generationConfig.responseFormat.text.schema.anyOf[0];
+  assert.deepEqual([...click.properties.id.enum].sort(), ['legacy-alpha', 'legacy-beta']);
+
+  const invalid = async () => {
+    for await (const _event of adapter.stream({ ...input, signal: new AbortController().signal })) {
+      // The invented ordinal must fail before becoming an executor command.
+    }
+  };
+  await assert.rejects(invalid(), /not present in this prompt/i);
 });
 
 test('need_vision retries once with media and exports route, TTFT, and provider token usage', async () => {

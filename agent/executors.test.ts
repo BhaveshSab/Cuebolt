@@ -106,7 +106,9 @@ test('native executor passes its allowlist and hash, and re-fences after approva
     assert.deepEqual(recorded[0].allowed, ['deploy-button']);
     const click = recorded.find((entry) => entry.type === 'click');
     assert.equal(click.targetId, 'deploy-button');
+    assert.equal(click.compactId, undefined, 'legacy original-ID fallback sends no fabricated compact ID');
     assert.equal(click.expectedHash, hash);
+    assert.equal(executor.validate(command('1'), currentFrame), false, 'an invented ordinal is not a legacy ID alias');
     assert.match(actions[0], /application result not yet verified/);
   } finally {
     executor.close();
@@ -162,6 +164,8 @@ test('native snapshot maps compact ids to exact original UIA identities and reje
     const currentFrame = { ...frame('12'), semanticHash: snapshot.semanticHash, scene: snapshot.scene };
     const click = { ...command('12'), semanticHash: snapshot.semanticHash };
     assert.equal(executor.validate(click, currentFrame), true);
+    assert.equal(executor.validate({ ...click, target: '1' }, currentFrame), false, 'ordinal position is not a compact-ID alias');
+    assert.equal(executor.validate({ ...click, target: 'deploy-button' }, currentFrame), false, 'raw UIA identity is not accepted beside the active compact ID');
     await executor.execute(click, currentFrame);
     const request = requests(log).find((entry) => entry.type === 'click');
     assert.equal(request.targetId, 'deploy-button');

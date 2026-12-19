@@ -6,6 +6,8 @@ Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce ev
 
 **Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at `https://github.com/BhaveshSab/Skydive.git`. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
 
+**Current latency-routing working tree:** these Gemini media-routing, diagnostics, and test changes are intentionally **uncommitted** on top of `aa94827c148ce25f8d671f991d960f45f8a2a418`; the published refactor does not contain them. Their Linux sandbox result is **70/70 across the two requested test commands** (23 engine + 47 agent), plus a passing frontend/TypeScript build. WebRTC was not rerun for this change. These are not Windows, physical-device, live-provider, or <1,000 ms acceptance results.
+
 ## 0. Safety and test setup
 
 1. Use a dedicated test desktop/user session with no private notifications, credentials, payment pages, messages, or sensitive files visible.
@@ -62,6 +64,8 @@ npm ci
 
 Record the checked-out commit with every result; a newer checkout is acceptable only if you rerun every applicable check against that exact HEAD. If you already have a checkout, inspect `git status --short` and `git remote -v` first and do not overwrite local work with a clean/reset command. Do not copy another machine’s `.env`, provider keys, `node_modules`, caches, or published binaries.
 
+To test the **current uncommitted latency-routing work**, also transfer and apply the exact reviewed `git diff` after recording the base HEAD, then save the diff hash and `git status --short` with the evidence. A clean clone at `aa94827…` alone contains only the older published-refactor counts below, not the new routing changes or tests.
+
 ## 3. Run automated checks
 
 ```powershell
@@ -72,13 +76,10 @@ $env:AGENT_TEST_STUN = "off"
 npm run agent:test:webrtc
 ```
 
-Expected when all applicable checks pass on Windows:
+Expected counts depend on the exact revision; record actual output rather than assuming either row:
 
-- Build succeeds.
-- Engine/routing/perception: **22 passed**.
-- Agent suite: **41 total; 34 passed and 7 skipped** on Windows. The seven skipped tests use the POSIX fake-helper fixture; the dry-run executor fence test still runs. Real Windows helper checks are the manual steps below. Record actual counts rather than assuming them.
-- Local Node WebRTC: **1 passed** when host ICE candidates work.
-- Total across those commands: **57 passed, 7 skipped** if every applicable test passes (22 engine + 34 agent + 1 WebRTC passed; 7 agent tests skipped). The latest Linux checkpoint instead ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC) with default STUN.
+- **Published refactor `aa94827…`:** build succeeds; **22 engine passed**; agent **41 total / 34 passed + 7 skipped** on Windows; local Node WebRTC **1 passed** when host ICE candidates work. Total **57 passed + 7 skipped / 64 total**. The refactor's Linux checkpoint ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC).
+- **Current uncommitted latency-routing diff:** the observed Linux sandbox requested commands passed **23/23 engine** and **47/47 agent** (**70/70**, no skips), and the build passed; WebRTC was not rerun. Expected Windows result if every applicable test passes is **23 engine passed**, agent **47 total / 39 passed + 8 skipped**, and WebRTC **1 passed** when local ICE works: **63 passed + 8 skipped / 71 total** across the three test commands. The eight skips are the POSIX fake-helper fixture tests; the dry-run executor fence still runs. Real Windows helper checks remain the manual steps below.
 
 If local WebRTC fails, isolate host-candidate/network issues from STUN with internet:
 
@@ -283,7 +284,7 @@ AGENT_REQUIRE_APPROVAL=true
 
 - `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the Gemini prompt and native executor. Include the exact original UI Automation ID of each control you intend to allow in any app. Compact prompt IDs are mapped back to these identities by the trusted host and are never allowlist entries themselves. Disabled, offscreen, zero-area, unallowlisted, and real structural/noninteractive elements remain excluded; do not assume that allowlisting makes every generic `card` eligible.
 - For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media when an image is attached and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
-- Exact `gemini-3.5-flash-lite` defaults to 48 output tokens and is capped at 64; other models retain 512. Leave `GEMINI_MAX_OUTPUT_TOKENS` unset/blank to defer to the adapter. `GEMINI_ELEMENT_LIMIT` defaults to 50 and accepts 40–60. Dense UIA scenes can remain text-only; sparse/visual/need_vision routes use the downscaled image.
+- Exact `gemini-3.5-flash-lite` defaults to 48 output tokens and is capped at 64; other models retain 512. Leave `GEMINI_MAX_OUTPUT_TOKENS` unset/blank to defer to the adapter. `GEMINI_ELEMENT_LIMIT` defaults to 50 and accepts 40–60. Complete UIA with explicit `truncated: false` and unique readable eligible labels stays text-only even with one or two targets; visual intent, missing/truncated/unverified/unlabeled/ambiguous UIA, zero eligible targets, and `need_vision` use the downscaled image when available.
 - Standard Vertex uses `GEMINI_VERTEX_PROJECT`, `GEMINI_VERTEX_LOCATION`, and `GEMINI_VERTEX_ACCESS_TOKEN`, with global, US/EU `.rep.`, or standard `REGION-aiplatform.googleapis.com` hosts. Priority PayGo is opt-in and official-Vertex-only. Mocked URL/header tests do not prove credentials, model/region support, or Priority capacity.
 - LOW media and MINIMAL/LOW thinking are latency/quality trade-offs, not guaranteed improvements. If target selection or task success regresses, raise `GEMINI_MEDIA_RESOLUTION` and/or `GEMINI_THINKING_LEVEL` and rerun the same workload.
 - Use `win-arm64` in the helper path on ARM64.
@@ -315,6 +316,7 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 | --- | --- | --- |
 | Real end-to-end action | With a harmless allowlisted target and your chosen approval policy, say the exact labeled target command. | Correct interim/final transcript; complete command for the exact compact ID; trusted mapping to the original allowlisted UIA identity; native acknowledgement; **visible intended outcome**. Acknowledgement alone is not success. |
 | Gemini 3 LOW/thinking quality | Run the same representative harmless tasks with the automatic LOW media and model-gated thinking settings. Inspect provider errors and export token usage. Raise resolution/thinking with the environment overrides if quality regresses, then repeat. | No schema/thinking/media HTTP 400; exact compact IDs map to the intended original identities; record task success and wrong clicks. Request-body tests alone are not a pass. |
+| Automatic text/vision routing | On a complete, non-truncated UIA scene with unique readable labels, repeat a harmless labeled command with only one or two eligible targets. Separately try a visual/spatial instruction and a missing, truncated, empty, unlabeled, or ambiguous UIA scene. Exercise `need_vision` and mid-retry barge-in only with harmless targets. | Clean small UIA uses `route: "text"`, `mediaIncluded: false`, and `visionReason: "clean"`—target count alone must not force JPEG. Visual cues or poor/missing UIA use `route: "vision"` with LOW media; omitted truncation metadata is `unverified`, never assumed complete. `needVision` records included or unmet vision demand; `intentRequiresVision` and `visionReason` distinguish intent/model signals from UIA quality. At most one marked `visionRetry` occurs per intent/UI/hash epoch; abort leaves `streamCompletedAt` unset and causes no loop. |
 | Duplicate-click suppression | Issue one finalized harmless command and let its click change the UI through v2/v3. Include a legitimate different-target next step, then a distinct final utterance if same-text/same-target reuse is required. | The acknowledged target is not physically clicked again under the same intent; any repeated model command increments `commandsDuplicate`; a different next-step target still works; a distinct final utterance ID rearms it. Repeated provider IDs/segments remain suppressed. Any unintended physical repeat fails. |
 | Repeated STT finals | Using a harmless reversible control, speak the same labeled command as two intentional utterances and observe the transcript/intent revisions. Retain the mocked repeated-segment and array/scalar `channel_index` tests. | Distinct accepted final IDs and timed stream positions can create separate intent epochs; repeated provider segment identities do not append or emit twice. Untimed messages retain the conservative legacy fallback. Only the intended physical clicks occur. |
 | Concurrent loops | Watch capture counters during inference/execution and repeat while speaking and changing the harmless UI. | Capture continues during model/action work; events show independent frame/intent/infer/execute activity; exports contain raw timings. |
@@ -374,18 +376,19 @@ The existing ignored `.cache/latency-check-summary.json` is earlier evidence, no
    ```
 
 8. Inspect:
-   - `concurrentSuccessfulClicks.finalIntentToAction.p50Ms/p95Ms/p99Ms` and `count`.
+   - `concurrentSuccessfulClicksByRoute.fastPath/geminiText/geminiVision.finalIntentToAction.p50Ms/p95Ms/p99Ms` and `count`. Legacy `uia-text` samples are included in `geminiText`; missing/unrecognized routes remain `unknown`.
+   - `acceptanceGate` and `unclassifiedClickCount`. A `null` gate means no samples/unknown, not a pass; resolve unclassified clicks before acceptance. `concurrentSuccessfulClicksAllRoutesSecondary` is context only and must not be used to mask a slow Gemini route.
    - `invalidJsonFiles` and `invalidTimingCount`—resolve these before acceptance.
    - Per-file frame transport, engine drops/stale counters, and capture counters. Use the final export for each trial when reading cumulative counters; do not sum repeated exports.
    - `real-outcome-summary.json` alongside latency.
 
-The percentile method is nearest-rank: `sorted[ceil(p/100 × N) − 1]`. The latency target passes only when the **real concurrent p95 is < 1,000 ms** under the agreed workload and the reported task-quality results are acceptable. `targetUnder1000Ms` in the JSON covers only this concurrent latency check, not the whole assignment. Task-success rate is successful trials / all trials; wrong-click rate is wrong physical clicks / all attempted physical clicks. Meet the challenge’s predeclared quality thresholds—do not invent one after seeing results—and any wrong click in a safety test fails that test.
+The percentile method is nearest-rank: `sorted[ceil(p/100 × N) − 1]`. The Gemini latency target passes only when **each populated Gemini route—text and vision separately—has real concurrent p95 < 1,000 ms** under the agreed workload and the reported task-quality results are acceptable. Fast-path samples cannot substitute for missing Gemini evidence. `targetUnder1000Ms` and `acceptanceGate` cover only their stated concurrent latency checks, not the whole assignment. Task-success rate is successful trials / all trials; wrong-click rate is wrong physical clicks / all attempted physical clicks. Meet the challenge’s predeclared quality thresholds—do not invent one after seeing results—and any wrong click in a safety test fails that test.
 
 Also evaluate the separate route/provider gates instead of hiding them inside the aggregate percentile:
 
 - Local fast-path actions must meet the predeclared **< 80 ms** local-action gate; report sample count and `routes[].durationMs` alongside end-to-end action timings.
-- Gemini-routed actions have their own **p95 < 1,000 ms** gate; do not let fast local clicks mask a slow provider route.
-- Inspect per-request provider-native `candidatesTokenCount` and `thoughtsTokenCount`; the stated acceptance gates are **candidates <= 30** and **thoughts = 0**. `includeThoughts: false` or MINIMAL thinking alone does not prove zero raw thinking tokens.
+- Gemini **text** and Gemini **vision** actions each have their own **p95 < 1,000 ms** gate; do not let fast local clicks or one Gemini route mask another. Empty route samples are `null`/unknown, not a pass.
+- Inspect per-request provider-native `candidatesTokenCount` and `thoughtsTokenCount`; the stated acceptance gates are **candidates <= 30** and **raw provider thoughts = 0**. A returned `0` is preserved. If the provider omits `thoughtsTokenCount`, it remains absent and `thoughtsTokenCountDerived` is `null`—unknown, never a fabricated passing zero. For a provider-supplied value, including `0` or `null`, that indicator is `false`. `includeThoughts: false` or MINIMAL thinking alone does not prove zero raw thinking tokens.
 - Engine `commandsDuplicate` must remain **0** in the accepted workload; investigate every unintended repeat rather than filtering it out of latency samples.
 - Measure dense-scene prompt-token behavior against the predeclared flatness criterion. The 40–60 element cap and mocked prompt bodies do not prove live prompt-token flatness.
 
@@ -403,7 +406,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 
 - **Real same-model sequential baseline:** only the scripted sequential benchmark exists. A real mode must wait for the full model stream before execution and use the same live model/frame/intent/executor, with alternating concurrent/sequential order and raw results. Do not compare live concurrent results with the simulated sequential number.
 - **Rigorous live full-stream timing:** command/action and provider `streamCompletedAt` fields exist and are mocked-test covered. The timestamp is exported only for successful EOF/parser completion, not aborts/errors/early termination. No real provider run has validated execution-before-stream-end behavior; do not claim it from timestamps alone.
-- **Route-specific latency, token, and quality gates:** local <80 ms, Gemini-routed p95 <1,000 ms, candidates <=30, thoughts = 0, duplicates = 0, sustained FPS, and dense prompt-token flatness still require representative on-PC evidence. Mocked requests, microbenchmarks, and the simulated paired benchmark cannot close them.
+- **Route-specific latency, token, media-routing, and quality gates:** local <80 ms, Gemini text and vision p95 <1,000 ms each, candidates <=30, raw provider thoughts = 0 (omitted is unknown), clean-small-UIA text/no-JPEG routing, bounded vision escalation, duplicates = 0, sustained FPS, and dense prompt-token flatness still require representative on-PC evidence. Mocked requests, microbenchmarks, and the simulated paired benchmark cannot close them.
 - **Typing, keyboard, hotkeys, scrolling, double-click, right-click, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted id-based click/wait/screenshot are accepted, and diagnostic parser drafts do not change that boundary.
 - **Atomic pixels/accessibility:** browser JPEG and native UI Automation are separate producers. Record this limitation; timestamp-matched capture remains engineering work.
 - **Redaction, human/input arbitration, durable audit, and post-action task verification:** not implemented. Manual outcome labels are required for this evaluation.
@@ -483,7 +486,7 @@ The source, tests, and findings are already published at `https://github.com/Bha
 Include:
 
 - Exact tested `git rev-parse HEAD`, repository URL, Windows/hardware/browser/provider/network environment.
-- Automated command output and the expected **22 engine passed; 34 agent passed / 7 skipped; 1 WebRTC passed** Windows explanation, replaced by actual counts if different.
+- Automated command output and the expected counts for the exact revision—published refactor **22 engine / 34 agent passed + 7 skipped / 1 WebRTC**, or current latency diff **23 engine / 39 agent passed + 8 skipped / 1 WebRTC**—replaced by actual counts if different.
 - Dry-run smoke JSON and physical-device observations.
 - Native `protocol: 1` ping, snapshot, zero-hash stale-rejection, allowlist-rejection, and harmless-click JSON plus visible-outcome notes.
 - Live diagnostics exports and manual task-outcome/wrong-click CSV.

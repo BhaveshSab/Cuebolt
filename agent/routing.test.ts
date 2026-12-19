@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { LocalCommandRouter, type LocalRouteDiagnostic } from './LocalCommandRouter';
 import type { ModelInput, UiElement } from '../src/engine/types';
 
@@ -85,4 +89,73 @@ test('interim prewarm prepares candidates without emitting an action and preserv
   const changedCommand = router.resolve(changedFrame);
   assert.equal(changedCommand?.target, '2', 'the same hash at a new UI version must not reuse stale candidates');
   assert.equal(diagnostics.at(-1)?.uiaId, 'second-action');
+});
+
+test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemini', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'skydive-route-summary-'));
+  try {
+    const click = (index: number, route: string | undefined, value: number) => ({
+      commandId: `command-${index}`,
+      type: 'click',
+      ok: true,
+      route,
+      intentAt: 1000 + index,
+      actionAt: 2000 + index,
+      finalIntentToActionMs: value,
+      latestStimulusToActionMs: value - 10,
+    });
+    const actionTimings = [
+      ...Array.from({ length: 200 }, (_, index) => click(index, 'fast-path', 50 + (index % 5))),
+      ...[1200, 1300, 1400, 1500].map((value, index) => click(1000 + index, index % 2 ? 'uia-text' : 'text', value)),
+      ...[1100, 1200, 1300, 1400].map((value, index) => click(2000 + index, 'vision', value)),
+      click(3000, undefined, 600),
+      click(3001, 'text', 9999),
+      { ...click(3002, 'text', 8888), ok: false },
+    ];
+    // Repeat one export row verbatim: deduplication must not change route counts.
+    actionTimings.push({ ...actionTimings[200] });
+    const payload = {
+      kind: 'skydive-diagnostics-v1',
+      exportedAt: new Date().toISOString(),
+      mode: 'live',
+      snapshot: { metrics: { actionTimings, frameTransportMs: [] } },
+    };
+    await writeFile(join(directory, 'live.json'), JSON.stringify(payload));
+    const output = join(directory, 'summary.json');
+    execFileSync(process.execPath, [resolve('scripts/summarize-diagnostics.mjs'), directory, '--out', output], { encoding: 'utf8' });
+    const summary = JSON.parse(await readFile(output, 'utf8'));
+    const routes = summary.concurrentSuccessfulClicksByRoute;
+    assert.equal(routes.fastPath.finalIntentToAction.count, 200);
+    assert.equal(routes.fastPath.finalIntentToAction.p95Ms, 54);
+    assert.equal(routes.fastPath.finalIntentToAction.targetUnder1000Ms, true);
+    assert.equal(routes.geminiText.finalIntentToAction.count, 5, 'text + legacy uia-text, successful and deduplicated only');
+    assert.equal(routes.geminiText.finalIntentToAction.p95Ms, 9999);
+    assert.equal(routes.geminiText.finalIntentToAction.maxMs, 9999);
+    assert.equal(routes.geminiText.finalIntentToAction.targetUnder1000Ms, false);
+    assert.equal(routes.geminiVision.finalIntentToAction.count, 4);
+    assert.equal(routes.geminiVision.finalIntentToAction.p95Ms, 1400);
+    assert.equal(routes.geminiVision.finalIntentToAction.targetUnder1000Ms, false);
+    assert.equal(routes.unknown.finalIntentToAction.count, 1);
+    assert.equal(summary.unclassifiedClickCount, 1);
+    assert.equal(summary.concurrentSuccessfulClicksAllRoutesSecondary.finalIntentToAction.targetUnder1000Ms, true,
+      'the fixture deliberately proves the pooled total can pass while Gemini routes fail');
+    assert.equal(summary.acceptanceGate.fastPathUnder80Ms, true);
+    assert.equal(summary.acceptanceGate.geminiText, false);
+    assert.equal(summary.acceptanceGate.geminiVision, false);
+
+    const fastOnlyDirectory = join(directory, 'fast-only');
+    await mkdir(fastOnlyDirectory);
+    await writeFile(join(fastOnlyDirectory, 'live.json'), JSON.stringify({
+      ...payload,
+      snapshot: { metrics: { actionTimings: [click(4000, 'fast-path', 50)], frameTransportMs: [] } },
+    }));
+    const fastOnlyOutput = join(directory, 'fast-only-summary.json');
+    execFileSync(process.execPath, [resolve('scripts/summarize-diagnostics.mjs'), fastOnlyDirectory, '--out', fastOnlyOutput], { encoding: 'utf8' });
+    const fastOnly = JSON.parse(await readFile(fastOnlyOutput, 'utf8'));
+    assert.equal(fastOnly.acceptanceGate.fastPathUnder80Ms, true);
+    assert.equal(fastOnly.acceptanceGate.geminiText, null, 'no Gemini text samples is unknown, not a pass');
+    assert.equal(fastOnly.acceptanceGate.geminiVision, null, 'no Gemini vision samples is unknown, not a pass');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

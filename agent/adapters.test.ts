@@ -11,6 +11,7 @@ async function captureGeminiRequest(
   accessibility?: 'ui-automation',
   intentText = 'Deploy',
   onRequest?: (url: string, init?: RequestInit) => void,
+  sceneOverrides: Partial<ScreenFrame['scene']> = {},
 ): Promise<any> {
   let requestBody: any;
   const fetchImpl: typeof fetch = async (url, init) => {
@@ -33,6 +34,8 @@ async function captureGeminiRequest(
       name: 'test',
       title: 'Test',
       accessibility,
+      ...(accessibility === 'ui-automation' ? { accessibilityTruncated: false } : {}),
+      ...sceneOverrides,
       elements: sceneElements ?? [
         { id: 'deploy-button', label: 'Deploy', kind: 'button', enabled: true, rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } },
         { id: 'alerts-toggle', label: 'Alerts', kind: 'toggle', enabled: true, rect: { x: 0.1, y: 0.3, width: 0.2, height: 0.1 } },
@@ -330,7 +333,7 @@ test('Gemini prompt filters by capability and the live executor allowlist', asyn
   assert.match(none.contents[0].parts[0].text, /targets=0;omitted=0/, 'an empty live allowlist must fail closed');
 });
 
-test('UIA-first requests are text-only unless sparse or visual cues require low-resolution media', async () => {
+test('clean labeled UIA routes to text for small dialogs and large target sets', async () => {
   const elements: ScreenFrame['scene']['elements'] = Array.from({ length: 6 }, (_, index) => ({
     id: String(index + 1),
     compactId: index + 1,
@@ -343,38 +346,111 @@ test('UIA-first requests are text-only unless sparse or visual cues require low-
     rect: { x: (index % 3) * 0.2, y: Math.floor(index / 3) * 0.2, width: 0.1, height: 0.1 },
   }));
   const allowedTargets = elements.map((element) => element.uiaId!);
-  const textOnly = await captureGeminiRequest(
-    { model: 'gemini-3.5-flash-lite', allowedTargets },
-    elements,
-    'ui-automation',
-  );
-  assert.equal(textOnly.contents[0].parts.length, 1);
-  assert.equal(textOnly.generationConfig.mediaResolution, undefined);
-  assert.equal(textOnly.generationConfig.maxOutputTokens, 48);
-  assert.deepEqual(textOnly.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL', includeThoughts: false });
-  const prompt = textOnly.contents[0].parts[0].text as string;
+  let lastBody: any;
+  for (const count of [1, 2, 5, 6]) {
+    const timings: any[] = [];
+    const body = await captureGeminiRequest(
+      { model: 'gemini-3.5-flash-lite', allowedTargets, onTiming: (timing) => { timings.push(timing); } },
+      elements.slice(0, count),
+      'ui-automation',
+    );
+    const timing = timings.at(-1);
+    assert.ok(timing);
+    assert.equal(body.contents[0].parts.length, 1, `${count} clean targets must not force JPEG`);
+    assert.equal(body.generationConfig.mediaResolution, undefined);
+    assert.equal(timing.route, 'text');
+    assert.equal(timing.mediaIncluded, false);
+    assert.equal(timing.needVision, false);
+    assert.equal(timing.intentRequiresVision, false);
+    assert.equal(timing.visionReason, 'clean');
+    assert.equal(timing.visionRetry, false);
+    assert.equal(timing.promptTargetCount, count);
+    assert.equal(timing.promptEligibleCount, count);
+    assert.equal(timing.promptOmittedCount, 0);
+    lastBody = body;
+  }
+  assert.equal(lastBody.generationConfig.maxOutputTokens, 48);
+  assert.deepEqual(lastBody.generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL', includeThoughts: false });
+  const prompt = lastBody.contents[0].parts[0].text as string;
   assert.match(prompt, /1\|btn\|Deploy/);
   assert.equal(prompt.includes('native-'), false);
   assert.equal(prompt.includes('rect'), false);
   assert.equal(prompt.includes('centerX'), false);
+});
 
-  const sparse = await captureGeminiRequest(
-    { model: 'gemini-3.5-flash-lite', allowedTargets },
-    elements.slice(0, 2),
-    'ui-automation',
-  );
-  assert.equal(sparse.contents[0].parts.length, 2);
-  assert.equal(sparse.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
-  assert.equal(sparse.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+test('visual intent and missing, truncated, unverified, unlabeled, empty, or ambiguous UIA retain vision', async () => {
+  const elements: ScreenFrame['scene']['elements'] = Array.from({ length: 3 }, (_, index) => ({
+    id: String(index + 1), compactId: index + 1, uiaId: `native-${index}`,
+    label: index === 0 ? 'Deploy' : `Control ${index}`, kind: 'button' as const,
+    controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+    rect: { x: index * 0.25, y: 0.1, width: 0.1, height: 0.1 },
+  }));
+  const allowedTargets = elements.map((element) => element.uiaId!);
+  const assertVision = async (
+    name: string,
+    sceneElements: ScreenFrame['scene']['elements'],
+    accessibility: 'ui-automation' | undefined,
+    intent: string,
+    reason: string,
+    intentRequiresVision: boolean,
+    sceneOverrides: Partial<ScreenFrame['scene']> = {},
+  ) => {
+    const timings: any[] = [];
+    const body = await captureGeminiRequest(
+      { model: 'gemini-3.5-flash-lite', allowedTargets, onTiming: (timing) => { timings.push(timing); } },
+      sceneElements,
+      accessibility,
+      intent,
+      undefined,
+      sceneOverrides,
+    );
+    const timing = timings.at(-1);
+    assert.ok(timing, name);
+    assert.equal(body.contents[0].parts.length, 2, name);
+    assert.equal(body.contents[0].parts[1].inlineData.mimeType, 'image/jpeg', name);
+    assert.equal(body.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW', name);
+    assert.equal(timing.route, 'vision', name);
+    assert.equal(timing.mediaIncluded, true, name);
+    assert.equal(timing.needVision, true, name);
+    assert.equal(timing.intentRequiresVision, intentRequiresVision, name);
+    assert.equal(timing.visionReason, reason, name);
+    assert.equal(timing.visionRetry, false, name);
+  };
 
-  const visual = await captureGeminiRequest(
-    { model: 'gemini-3.5-flash-lite', allowedTargets },
-    elements,
+  await assertVision('color/position cue', elements.slice(0, 2), 'ui-automation', 'Click the red icon at the top right', 'intent-visual-cue', true);
+  await assertVision('chart cue', elements.slice(0, 2), 'ui-automation', 'Read the chart', 'intent-visual-cue', true);
+  await assertVision('screenshot cue', elements.slice(0, 2), 'ui-automation', 'Take a screenshot', 'intent-visual-cue', true);
+  await assertVision('missing UIA', elements.slice(0, 2), undefined, 'Deploy', 'missing', false);
+  await assertVision('truncated UIA', elements.slice(0, 2), 'ui-automation', 'Deploy', 'truncated', false, { accessibilityTruncated: true });
+  await assertVision('unverified UIA', elements.slice(0, 2), 'ui-automation', 'Deploy', 'unverified', false, { accessibilityTruncated: undefined });
+  await assertVision('unlabeled UIA', [elements[0], { ...elements[1], label: '!!!' }], 'ui-automation', 'Deploy', 'unlabeled', false);
+  await assertVision('empty UIA', [], 'ui-automation', 'Deploy', 'no-eligible-targets', false);
+  await assertVision('ambiguous UIA', [elements[0], { ...elements[1], label: ' deploy ' }], 'ui-automation', 'Deploy', 'ambiguous', false);
+
+  const neverTimings: any[] = [];
+  const never = await captureGeminiRequest(
+    { model: 'gemini-3.5-flash-lite', allowedTargets, mediaMode: 'never', onTiming: (timing) => { neverTimings.push(timing); } },
+    elements.slice(0, 1),
     'ui-automation',
-    'Click the red icon at the top right',
+    'Click the red icon',
   );
-  assert.equal(visual.contents[0].parts.length, 2);
-  assert.equal(visual.generationConfig.mediaResolution, 'MEDIA_RESOLUTION_LOW');
+  assert.equal(never.contents[0].parts.length, 1, 'explicit mediaMode=never remains an override');
+  assert.equal(neverTimings.at(-1).route, 'text');
+  assert.equal(neverTimings.at(-1).needVision, true);
+  assert.equal(neverTimings.at(-1).intentRequiresVision, true);
+  assert.equal(neverTimings.at(-1).visionReason, 'media-mode-never');
+
+  const poorNeverTimings: any[] = [];
+  const poorNever = await captureGeminiRequest(
+    { model: 'gemini-3.5-flash-lite', allowedTargets, mediaMode: 'never', onTiming: (timing) => { poorNeverTimings.push(timing); } },
+    [{ ...elements[0], label: '!!!' }],
+    'ui-automation',
+    'Deploy',
+  );
+  assert.equal(poorNever.contents[0].parts.length, 1);
+  assert.equal(poorNeverTimings.at(-1).needVision, true, 'overridden vision demand remains visible');
+  assert.equal(poorNeverTimings.at(-1).intentRequiresVision, false);
+  assert.equal(poorNeverTimings.at(-1).visionReason, 'media-mode-never');
 });
 
 test('compact universal schema parses diagnostic operations without trusting model routing metadata', () => {
@@ -399,7 +475,7 @@ test('need_vision retries once with media and exports route, TTFT, and provider 
   }));
   const frame: ScreenFrame = {
     frameId: 1, capturedAt: Date.now(), uiVersion: 1, semanticHash: 'hash',
-    scene: { name: 'generic', title: 'Generic', accessibility: 'ui-automation', elements },
+    scene: { name: 'generic', title: 'Generic', accessibility: 'ui-automation', accessibilityTruncated: false, elements },
     media: { width: 10, height: 10, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
   };
   const intent: IntentState = { text: 'Deploy', final: true, revision: 1, updatedAt: Date.now() };
@@ -429,13 +505,29 @@ test('need_vision retries once with media and exports route, TTFT, and provider 
   assert.equal(bodies[1].contents[0].parts.length, 2);
   const finalTimings = new Map(timings.map((timing) => [timing.requestId, timing]));
   assert.equal(finalTimings.size, 2);
-  for (const timing of finalTimings.values()) {
+  const orderedTimings = [...finalTimings.values()];
+  for (const timing of orderedTimings) {
     assert.equal(typeof timing.ttftMs, 'number');
-    assert.equal(typeof timing.streamCompletedAt, 'number');
     assert.equal(timing.usage.thoughtsTokenCount, 0);
+    assert.equal(Object.hasOwn(timing.usage, 'thoughtsTokenCount'), true, 'provider zero must remain present');
+    assert.equal(timing.usage.thoughtsTokenCountDerived, false);
     assert.equal(timing.usage.candidatesTokenCount, 20);
   }
-  assert.deepEqual([...finalTimings.values()].map((timing) => timing.route).sort(), ['uia-text', 'vision']);
+  assert.equal(orderedTimings[0].route, 'text');
+  assert.equal(orderedTimings[0].mediaIncluded, false);
+  assert.equal(orderedTimings[0].needVision, true);
+  assert.equal(orderedTimings[0].intentRequiresVision, false);
+  assert.equal(orderedTimings[0].visionReason, 'clean');
+  assert.equal(orderedTimings[0].visionRetry, false);
+  assert.equal(orderedTimings[0].streamCompletedAt, undefined, 'escalation cancels the text body before EOF');
+  assert.equal(orderedTimings[1].route, 'vision');
+  assert.equal(orderedTimings[1].mediaIncluded, true);
+  assert.equal(orderedTimings[1].needVision, true);
+  assert.equal(orderedTimings[1].intentRequiresVision, false);
+  assert.equal(orderedTimings[1].visionReason, 'model-requested');
+  assert.equal(orderedTimings[1].visionRetry, true);
+  assert.equal(typeof orderedTimings[1].streamCompletedAt, 'number');
+  assert.deepEqual(orderedTimings.map((timing) => timing.route).sort(), ['text', 'vision']);
 
   adapter.prewarm({ frame, intent: { ...intent, final: false }, signal: new AbortController().signal });
   const changedFrame: ScreenFrame = {
@@ -460,6 +552,145 @@ test('need_vision retries once with media and exports route, TTFT, and provider 
   const changedPrompt = bodies[2].contents[0].parts[0].text as string;
   assert.match(changedPrompt, /Fresh 5/, 'a new UI version must rebuild candidates even when the hash is unchanged');
   assert.equal(changedPrompt.includes('Deploy'), false);
+  adapter.close();
+});
+
+test('vision escalation is capped per intent/UI epoch and omitted thoughts stay absent', async () => {
+  const elements: ScreenFrame['scene']['elements'] = Array.from({ length: 2 }, (_, index) => ({
+    id: String(index + 1), compactId: index + 1, uiaId: `native-${index}`,
+    label: index === 0 ? 'Deploy' : 'Cancel', kind: 'button' as const,
+    controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+    rect: { x: index * 0.3, y: 0.1, width: 0.1, height: 0.1 },
+  }));
+  const frame: ScreenFrame = {
+    frameId: 1, capturedAt: 1, uiVersion: 1, semanticHash: 'hash',
+    scene: { name: 'generic', title: 'Generic', accessibility: 'ui-automation', accessibilityTruncated: false, elements },
+    media: { width: 10, height: 10, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const intent: IntentState = { text: 'Deploy', final: true, revision: 7, updatedAt: 1 };
+  const bodies: any[] = [];
+  const timings: any[] = [];
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    const payload = {
+      candidates: [{ content: { parts: [{ text: '{"op":"need_vision"}' }] } }],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 1, totalTokenCount: 11 },
+    };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { status: 200 });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test', model: 'gemini-3.5-flash-lite', allowedTargets: elements.map((element) => element.uiaId!),
+    fetchImpl, onTiming: (timing) => { timings.push(timing); },
+  });
+  const drain = async (currentFrame = frame) => {
+    for await (const _event of adapter.stream({ frame: currentFrame, intent, signal: new AbortController().signal })) {
+      // Drain each bounded stream.
+    }
+  };
+  await drain();
+  assert.equal(bodies.length, 2, 'one text call and one vision retry');
+  await drain();
+  assert.equal(bodies.length, 3, 'the same intent/UI/hash cannot escalate a second time');
+  await drain({ ...frame, frameId: 2, uiVersion: 2, semanticHash: 'hash-2' });
+  assert.equal(bodies.length, 5, 'a new UI epoch receives its own single bounded retry');
+  assert.deepEqual(bodies.map((body) => body.contents[0].parts.length), [1, 2, 1, 1, 2]);
+
+  const finalTimings = [...new Map(timings.map((timing) => [timing.requestId, timing])).values()];
+  assert.deepEqual(finalTimings.map((timing) => timing.route), ['text', 'vision', 'text', 'text', 'vision']);
+  assert.deepEqual(finalTimings.map((timing) => timing.visionRetry), [false, true, false, false, true]);
+  assert.deepEqual(finalTimings.map((timing) => timing.visionReason), ['clean', 'model-requested', 'clean', 'clean', 'model-requested']);
+  assert.equal(finalTimings[0].streamCompletedAt, undefined);
+  assert.equal(typeof finalTimings[1].streamCompletedAt, 'number');
+  assert.equal(typeof finalTimings[2].streamCompletedAt, 'number');
+  assert.equal(finalTimings[3].streamCompletedAt, undefined);
+  assert.equal(typeof finalTimings[4].streamCompletedAt, 'number');
+  for (const timing of finalTimings) {
+    assert.ok(timing.usage);
+    assert.equal(timing.usage.thoughtsTokenCount, undefined);
+    assert.equal(Object.hasOwn(timing.usage, 'thoughtsTokenCount'), false, 'omitted provider data must not become zero');
+    assert.equal(JSON.stringify(timing.usage).includes('"thoughtsTokenCount":'), false);
+    assert.equal(timing.usage.thoughtsTokenCountDerived, null);
+    assert.equal(timing.intentRequiresVision, false);
+    assert.equal(timing.needVision, true, 'the explicit model signal remains visible');
+  }
+  adapter.close();
+});
+
+test('abort cancels an in-flight vision retry and a new intent epoch remains bounded', async () => {
+  const elements: ScreenFrame['scene']['elements'] = [{
+    id: '1', compactId: 1, uiaId: 'native-1', label: 'Save', kind: 'button',
+    controlType: 'Button', controlPatterns: ['InvokePattern'], enabled: true,
+    rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+  }];
+  const frame: ScreenFrame = {
+    frameId: 1, capturedAt: 1, uiVersion: 1, semanticHash: 'hash',
+    scene: { name: 'generic', title: 'Generic', accessibility: 'ui-automation', accessibilityTruncated: false, elements },
+    media: { width: 10, height: 10, encoding: 'jpeg', data: new Uint8Array([1, 2, 3]) },
+  };
+  const bodies: any[] = [];
+  const timings: any[] = [];
+  let requests = 0;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    requests += 1;
+    const requestNumber = requests;
+    bodies.push(JSON.parse(String(init?.body)));
+    const signal = init?.signal ?? undefined;
+    if (requestNumber === 2) {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const payload = { candidates: [{ content: { parts: [{ text: '{"op":"w"' }] } }] };
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`));
+          signal?.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+        },
+      });
+      return new Response(body, { status: 200 });
+    }
+    const text = requestNumber % 2 === 1 ? '{"op":"need_vision"}' : undefined;
+    const payload = {
+      candidates: text ? [{ content: { parts: [{ text }] } }] : [],
+      usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 1, totalTokenCount: 11 },
+    };
+    return new Response(`data: ${JSON.stringify(payload)}\n\n`, { status: 200 });
+  };
+  const adapter = new GeminiModelAdapter({
+    apiKey: 'test', model: 'gemini-3.5-flash-lite', allowedTargets: ['native-1'], fetchImpl,
+    onTiming: (timing) => { timings.push(timing); },
+  });
+  const abort = new AbortController();
+  const intent: IntentState = { text: 'Save', final: true, revision: 1, updatedAt: 1 };
+  const events: string[] = [];
+  let abortError: unknown;
+  try {
+    for await (const event of adapter.stream({ frame, intent, signal: abort.signal })) {
+      events.push(event.type);
+      if (requests === 2 && event.type === 'delta') abort.abort();
+    }
+  } catch (error) {
+    abortError = error;
+  }
+  assert.ok(abortError instanceof Error);
+  assert.equal((abortError as Error).name, 'AbortError');
+  assert.equal(requests, 2, 'abort prevents any further retry');
+  assert.equal(events.includes('done'), false);
+  assert.deepEqual(bodies.map((body) => body.contents[0].parts.length), [1, 2]);
+  const abortedTiming = [...new Map(timings.map((timing) => [timing.requestId, timing])).values()].at(-1);
+  assert.equal(abortedTiming.route, 'vision');
+  assert.equal(abortedTiming.visionRetry, true);
+  assert.equal(abortedTiming.streamCompletedAt, undefined);
+  assert.match(abortedTiming.error, /abort/i);
+
+  const nextEvents: string[] = [];
+  for await (const event of adapter.stream({
+    frame,
+    intent: { ...intent, revision: 2 },
+    signal: new AbortController().signal,
+  })) nextEvents.push(event.type);
+  assert.equal(requests, 4, 'a new intent revision gets one text call and one vision retry');
+  assert.equal(nextEvents.at(-1), 'done');
+  assert.deepEqual(bodies.map((body) => body.contents[0].parts.length), [1, 2, 1, 2]);
+  const finalTimings = [...new Map(timings.map((timing) => [timing.requestId, timing])).values()];
+  assert.deepEqual(finalTimings.map((timing) => timing.visionRetry), [false, true, false, true]);
+  assert.equal(typeof finalTimings[3].streamCompletedAt, 'number');
   adapter.close();
 });
 

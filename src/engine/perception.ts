@@ -1,7 +1,6 @@
 import type { ModelInput, Rect, UiElement } from './types';
 
 export const DEFAULT_PROMPT_ELEMENT_LIMIT = 50;
-export const MIN_TEXT_ONLY_ELEMENTS = 5;
 
 const INTERACTIVE_CONTROL_TYPES = new Set([
   'button',
@@ -192,6 +191,51 @@ export function eligibleElements(
     }
   }
   return result;
+}
+
+export type UiAccessibilityQuality =
+  | 'clean'
+  | 'missing'
+  | 'truncated'
+  | 'unverified'
+  | 'no-eligible-targets'
+  | 'unlabeled'
+  | 'ambiguous';
+
+export interface UiAccessibilityAssessment {
+  quality: UiAccessibilityQuality;
+  eligibleCount: number;
+  labeledCount: number;
+}
+
+/**
+ * Generic text-route quality gate. It deliberately uses no window title,
+ * process name, application ID, control ID, or label allowlist. Text is safe
+ * only for complete UIA with unique, readable labels on every eligible target;
+ * all other scenes retain the vision route when pixels are available.
+ */
+export function assessUiAccessibility(
+  input: ModelInput | { frame: ModelInput['frame'] },
+  allowedTargets: ReadonlySet<string> | null,
+): UiAccessibilityAssessment {
+  const scene = input.frame.scene;
+  if (scene.accessibility !== 'ui-automation') {
+    return { quality: 'missing', eligibleCount: 0, labeledCount: 0 };
+  }
+  if (scene.accessibilityTruncated === true) {
+    return { quality: 'truncated', eligibleCount: 0, labeledCount: 0 };
+  }
+  if (scene.accessibilityTruncated !== false) {
+    return { quality: 'unverified', eligibleCount: 0, labeledCount: 0 };
+  }
+  const eligible = eligibleElements(input, allowedTargets, true);
+  const labels = eligible.map((element) => normalizeText(element.label));
+  const labeledCount = labels.filter(Boolean).length;
+  let quality: UiAccessibilityQuality = 'clean';
+  if (eligible.length === 0) quality = 'no-eligible-targets';
+  else if (labeledCount !== eligible.length) quality = 'unlabeled';
+  else if (new Set(labels).size !== labels.length) quality = 'ambiguous';
+  return { quality, eligibleCount: eligible.length, labeledCount };
 }
 
 export function tokenize(value: string): string[] {
@@ -390,7 +434,7 @@ export function serializeCompactElements(elements: UiElement[]): string {
 
 /** Generic visual/spatial cues only; no application names or target IDs. */
 export function hasVisualCues(text: string): boolean {
-  return /\b(?:red|orange|yellow|green|blue|purple|pink|brown|black|white|gray|grey|icon|icons|image|picture|logo|color|colour|top|bottom|left|right|upper|lower|next\s+to|beside|above|below|nearby|near)\b/i.test(text);
+  return /\b(?:red|orange|yellow|green|blue|purple|pink|brown|black|white|gray|grey|icon|icons|image|images|picture|pictures|logo|color|colour|top|bottom|left|right|upper|lower|next\s+to|beside|above|below|nearby|near|chart|charts|graph|graphs|diagram|diagrams|screenshot|screenshots|screen\s+capture|canvas|visual|visually|appearance)\b/i.test(text);
 }
 
 export function isActiveInputElement(element: UiElement): boolean {

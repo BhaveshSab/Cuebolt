@@ -12,6 +12,8 @@ import type {
 } from '../src/engine/types';
 import {
   DEFAULT_PROMPT_ELEMENT_LIMIT,
+  assessUiAccessibility,
+  type UiAccessibilityQuality,
   compactTargetId,
   eligibleElements,
   hasVisualCues,
@@ -92,20 +94,36 @@ export interface GeminiUsage {
   promptTokens?: number;
   cachedContentTokens?: number;
   candidatesTokens?: number;
-  thoughtsTokens?: number;
+  thoughtsTokens?: number | null;
   totalTokens?: number;
   /** Provider-native names are retained alongside the original UI aliases. */
   promptTokenCount?: number;
   candidatesTokenCount?: number;
-  thoughtsTokenCount?: number;
+  thoughtsTokenCount?: number | null;
+  /** false = raw provider value (including zero/null); null = provider omitted it; no value is ever derived. */
+  thoughtsTokenCountDerived?: boolean | null;
   totalTokenCount?: number;
   trafficType?: string;
+}
+
+export type GeminiRoute = 'text' | 'vision';
+export type GeminiVisionReason = UiAccessibilityQuality |
+  'intent-visual-cue' | 'model-requested' | 'media-mode-always' | 'media-mode-never' | 'media-unavailable';
+
+interface MediaDecision {
+  includeMedia: boolean;
+  route: GeminiRoute;
+  reason: GeminiVisionReason;
+  intentRequiresVision: boolean;
+  modelRequested: boolean;
+  visionRetry: boolean;
+  needVision: boolean;
 }
 
 export interface GeminiRequestTiming {
   requestId: string;
   model: string;
-  route: 'uia-text' | 'vision';
+  route: GeminiRoute;
   startedAt: number;
   firstTokenAt?: number;
   firstCommandAt?: number;
@@ -120,7 +138,12 @@ export interface GeminiRequestTiming {
   promptOmittedCount: number;
   rankMs: number;
   mediaIncluded: boolean;
+  /** True when vision is included or required but unavailable/overridden. */
   needVision: boolean;
+  /** Independent intent-only signal; use visionReason for UIA/model/mode causes. */
+  intentRequiresVision: boolean;
+  visionReason: GeminiVisionReason;
+  visionRetry: boolean;
   priorityRequested: boolean;
   usage?: GeminiUsage;
   error?: string;
@@ -360,6 +383,7 @@ export class GeminiModelAdapter implements ModelAdapter {
   private readonly elementLimit: number;
   private requestSequence = 0;
   private candidateCache: CandidateCache | null = null;
+  private readonly visionRetryEpochs = new Set<string>();
 
   constructor(private readonly options: GeminiAdapterOptions) {
     if (!options.apiKey && !options.accessToken) throw new Error('Gemini API key or access token is required');
@@ -406,33 +430,41 @@ export class GeminiModelAdapter implements ModelAdapter {
   }
 
   close(): void {
+    this.visionRetryEpochs.clear();
+    this.candidateCache = null;
     this.http2.close();
   }
 
   async *stream(input: ModelInput): AsyncGenerator<ModelEvent> {
-    const initialMedia = this.shouldIncludeMedia(input, false);
-    const initialRoute = initialMedia ? 'vision' : 'uia-text';
-    let needVision = false;
+    const initialDecision = this.mediaDecision(input);
     let emittedExecutable = false;
+    let escalateToVision = false;
 
-    for await (const event of this.requestEvents(input, initialMedia, initialRoute)) {
-      if (event.type === 'command' && event.command.type === 'need_vision') {
-        needVision = true;
-        continue;
+    for await (const event of this.requestEvents(input, initialDecision)) {
+      if (event.type === 'command') {
+        const command = event.command;
+        const visionSignal = command.type === 'need_vision';
+        if (visionSignal && !initialDecision.includeMedia && !emittedExecutable && this.consumeVisionRetry(input)) {
+          // Closing this iterator cancels the text response body before the one
+          // bounded image pass. The signal itself is not an executable action.
+          escalateToVision = true;
+          break;
+        }
+        if (command.type === 'need_vision') continue;
+        emittedExecutable = true;
       }
-      if (event.type === 'command') emittedExecutable = true;
       yield event;
     }
 
-    // A text-only need_vision result triggers exactly one image pass. Never
-    // retry after an executable command, and never loop on repeated need_vision.
-    if (needVision && !emittedExecutable && !initialMedia && input.frame.media && this.options.mediaMode !== 'never') {
-      for await (const event of this.requestEvents(input, true, 'vision')) {
+    if (escalateToVision && !input.signal.aborted) {
+      const retryDecision = this.mediaDecision(input, true, true, true);
+      for await (const event of this.requestEvents(input, retryDecision)) {
+        // A repeated need_vision on the image pass is never another retry.
         if (event.type === 'command' && event.command.type === 'need_vision') continue;
         yield event;
       }
     }
-    yield { type: 'done' };
+    if (!input.signal.aborted) yield { type: 'done' };
   }
 
   private endpoint(): URL {
@@ -451,15 +483,54 @@ export class GeminiModelAdapter implements ModelAdapter {
     return new URL(`${baseUrl}/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`);
   }
 
-  private shouldIncludeMedia(input: ModelInput, forceVision: boolean): boolean {
+  private mediaDecision(
+    input: ModelInput,
+    forceVision = false,
+    modelRequested = false,
+    visionRetry = false,
+  ): MediaDecision {
+    const intentRequiresVision = hasVisualCues(input.intent.text);
     const mode = this.options.mediaMode ?? 'auto';
-    if (mode === 'never' || !input.frame.media) return false;
-    if (mode === 'always' || forceVision) return true;
-    // Apply the same generic sparse/visual policy to UIA and adapter-only
-    // scenes. A populated, non-sparse accessibility list stays text-only;
-    // an empty/sparse scene or an explicit visual cue uses the downscaled frame.
-    const interactiveCount = eligibleElements(input, this.allowedTargets, true).length;
-    return interactiveCount < 5 || hasVisualCues(input.intent.text);
+    const assessment = assessUiAccessibility(input, this.allowedTargets);
+    const base = {
+      intentRequiresVision,
+      modelRequested,
+      visionRetry,
+      needVision: intentRequiresVision || modelRequested || assessment.quality !== 'clean',
+    };
+    if (mode === 'never') {
+      return { ...base, includeMedia: false, route: 'text', reason: 'media-mode-never' };
+    }
+    if (!input.frame.media) {
+      return { ...base, includeMedia: false, route: 'text', reason: 'media-unavailable' };
+    }
+    if (forceVision || modelRequested) {
+      return { ...base, needVision: true, includeMedia: true, route: 'vision', reason: 'model-requested' };
+    }
+    if (mode === 'always') {
+      return { ...base, needVision: true, includeMedia: true, route: 'vision', reason: 'media-mode-always' };
+    }
+    if (intentRequiresVision) {
+      return { ...base, includeMedia: true, route: 'vision', reason: 'intent-visual-cue' };
+    }
+    if (assessment.quality === 'clean') {
+      return { ...base, includeMedia: false, route: 'text', reason: 'clean' };
+    }
+    return { ...base, includeMedia: true, route: 'vision', reason: assessment.quality };
+  }
+
+  /** Consume at most one escalation for an intent + UI identity, across streams. */
+  private consumeVisionRetry(input: ModelInput): boolean {
+    if (input.signal.aborted || !input.frame.media || (this.options.mediaMode ?? 'auto') === 'never') return false;
+    const key = JSON.stringify([input.intent.revision, input.frame.uiVersion, input.frame.semanticHash]);
+    if (this.visionRetryEpochs.has(key)) return false;
+    this.visionRetryEpochs.add(key);
+    while (this.visionRetryEpochs.size > 256) {
+      const oldest = this.visionRetryEpochs.values().next().value;
+      if (oldest === undefined) break;
+      this.visionRetryEpochs.delete(oldest);
+    }
+    return true;
   }
 
   private candidates(input: ModelInput, includeEmptyLabels: boolean): { elements: UiElement[]; ranked: UiElement[]; rankMs: number } {
@@ -503,11 +574,11 @@ export class GeminiModelAdapter implements ModelAdapter {
 
   private async *requestEvents(
     input: ModelInput,
-    includeMedia: boolean,
-    route: 'uia-text' | 'vision',
+    decision: MediaDecision,
   ): AsyncGenerator<ModelEvent> {
     const requestId = `gemini-${++this.requestSequence}`;
     const model = stripModelsPrefix(this.options.model);
+    const { includeMedia, route } = decision;
     const includeEmptyLabels = includeMedia;
     const prompt = this.promptFor(input, includeEmptyLabels);
     const media = includeMedia ? mediaBase64(input.frame) : null;
@@ -563,7 +634,10 @@ export class GeminiModelAdapter implements ModelAdapter {
       promptOmittedCount: prompt.omittedCount,
       rankMs: prompt.rankMs,
       mediaIncluded: Boolean(media),
-      needVision: false,
+      needVision: decision.needVision,
+      intentRequiresVision: decision.intentRequiresVision,
+      visionReason: decision.reason,
+      visionRetry: decision.visionRetry,
       priorityRequested: this.options.priorityPayGo === true,
     };
     const publish = () => this.options.onTiming?.({
@@ -628,14 +702,19 @@ export class GeminiModelAdapter implements ModelAdapter {
             promptTokens: usage.promptTokenCount,
             cachedContentTokens: usage.cachedContentTokenCount,
             candidatesTokens: usage.candidatesTokenCount,
-            thoughtsTokens: usage.thoughtsTokenCount,
             totalTokens: usage.totalTokenCount,
             promptTokenCount: usage.promptTokenCount,
             candidatesTokenCount: usage.candidatesTokenCount,
-            thoughtsTokenCount: usage.thoughtsTokenCount,
+            thoughtsTokenCountDerived: usage.thoughtsTokenCount === undefined ? null : false,
             totalTokenCount: usage.totalTokenCount,
             trafficType: usage.trafficType,
           };
+          // Preserve provider-reported zero (and null) without manufacturing a
+          // zero when the provider omitted the field altogether.
+          if (usage.thoughtsTokenCount !== undefined) {
+            converted.thoughtsTokens = usage.thoughtsTokenCount;
+            converted.thoughtsTokenCount = usage.thoughtsTokenCount;
+          }
           timing.usage = converted;
           this.options.onUsage?.(converted);
           publish();

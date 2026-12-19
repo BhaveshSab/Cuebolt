@@ -10,7 +10,7 @@ export type CommandType =
   | 'screenshot'
   | 'need_vision';
 
-export type ActionRoute = 'fast-path' | 'uia-text' | 'vision' | 'model';
+export type ActionRoute = 'fast-path' | 'text' | 'uia-text' | 'vision' | 'model';
 
 export interface Rect {
   /** Normalized to the screen: 0..1 */
@@ -50,6 +50,8 @@ export interface ScreenScene {
   elements: UiElement[];
   /** Set by the trusted native collector, not inferred from an app name. */
   accessibility?: 'ui-automation';
+  /** Only explicit false proves complete UIA; true=truncated and undefined=unverified. */
+  accessibilityTruncated?: boolean;
 }
 
 export interface FrameMedia {

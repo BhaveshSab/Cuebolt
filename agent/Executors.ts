@@ -169,14 +169,19 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       semanticHash: response.semanticHash,
       capturedAt: Date.now(),
       foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
-      truncated: response.truncated === true,
+      truncated: response.truncated,
       scene: {
         name: 'windows-live',
         title: String(response.foregroundWindow ?? 'Windows foreground window').slice(0, 512),
-        subtitle: response.truncated === true ? 'UI Automation snapshot — INCOMPLETE; input disabled' : 'UI Automation snapshot',
+        subtitle: response.truncated === true
+          ? 'UI Automation snapshot — INCOMPLETE; input disabled'
+          : response.truncated === false
+            ? 'UI Automation snapshot'
+            : 'UI Automation snapshot — completeness UNVERIFIED',
         accessibility: 'ui-automation',
+        ...(typeof response.truncated === 'boolean' ? { accessibilityTruncated: response.truncated } : {}),
         elements,
-        status: response.truncated === true ? 'warning' : 'idle',
+        status: response.truncated === false ? 'idle' : 'warning',
       },
     };
   }

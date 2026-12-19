@@ -211,6 +211,23 @@ test('native ping rejects an unsupported protocol version', { skip }, async (t) 
   }
 });
 
+test('native snapshot never fabricates completeness when truncation metadata is omitted', { skip }, async (t) => {
+  logFixture(t);
+  process.env.FAKE_NATIVE_OMIT_TRUNCATED = '1';
+  t.after(() => { delete process.env.FAKE_NATIVE_OMIT_TRUNCATED; });
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+  try {
+    const snapshot = await executor.snapshot();
+    assert.equal(snapshot.truncated, undefined);
+    assert.equal(Object.hasOwn(snapshot.scene, 'accessibilityTruncated'), false);
+    assert.equal(snapshot.scene.accessibilityTruncated, undefined);
+    assert.equal(snapshot.scene.status, 'warning');
+    assert.match(snapshot.scene.subtitle ?? '', /UNVERIFIED/);
+  } finally {
+    executor.close();
+  }
+});
+
 test('native snapshot validates and maps the accessibility scene', { skip }, async (t) => {
   const log = logFixture(t);
   const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], true, async () => false);
@@ -223,6 +240,8 @@ test('native snapshot validates and maps the accessibility scene', { skip }, asy
     assert.equal(snapshot.scene.title, 'Fake native window');
     assert.equal(snapshot.scene.elements[0].id, 'deploy-button');
     assert.equal(snapshot.truncated, false);
+    assert.equal(snapshot.scene.accessibility, 'ui-automation');
+    assert.equal(snapshot.scene.accessibilityTruncated, false);
   } finally {
     executor.close();
   }

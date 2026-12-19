@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assessUiAccessibility,
   directActionTarget,
   eligibleElements,
   hasVisualCues,
@@ -27,7 +28,7 @@ const inputFor = (elements: UiElement[]): ModelInput => ({
     capturedAt: 1,
     uiVersion: 1,
     semanticHash: 'hash',
-    scene: { name: 'generic', title: 'Generic window', elements, accessibility: 'ui-automation' },
+    scene: { name: 'generic', title: 'Generic window', elements, accessibility: 'ui-automation', accessibilityTruncated: false },
   },
   intent: { text: 'Click Save', final: true, revision: 1, updatedAt: 1 },
   signal: new AbortController().signal,
@@ -114,12 +115,34 @@ test('dense ranking is capped, exact-match aware, compact, and free of raw coord
   assert.equal(serialized.includes('centerX'), false);
 });
 
+test('UIA text-route quality uses generic completeness, labels, and ambiguity', () => {
+  const clean = [
+    element('1', 'Save', { controlType: 'Button', rect: rect(0.1, 0.1) }),
+    element('2', 'Cancel', { controlType: 'Button', rect: rect(0.5, 0.1) }),
+  ];
+  assert.deepEqual(assessUiAccessibility(inputFor(clean), null), { quality: 'clean', eligibleCount: 2, labeledCount: 2 });
+  assert.equal(assessUiAccessibility(inputFor([]), null).quality, 'no-eligible-targets');
+  assert.equal(assessUiAccessibility(inputFor([clean[0], { ...clean[1], label: '!!!' }]), null).quality, 'unlabeled');
+  assert.equal(assessUiAccessibility(inputFor([clean[0], { ...clean[1], label: ' save ' }]), null).quality, 'ambiguous');
+  const truncated = inputFor(clean);
+  truncated.frame.scene.accessibilityTruncated = true;
+  assert.equal(assessUiAccessibility(truncated, null).quality, 'truncated');
+  const unverified = inputFor(clean);
+  delete unverified.frame.scene.accessibilityTruncated;
+  assert.equal(assessUiAccessibility(unverified, null).quality, 'unverified');
+  const missing = inputFor(clean);
+  missing.frame.scene.accessibility = undefined;
+  assert.equal(assessUiAccessibility(missing, null).quality, 'missing');
+});
+
 test('direct phrase parsing and visual cues remain generic and conservative', () => {
   assert.deepEqual(directActionTarget('Please click the Save button.'), { verb: 'click', target: 'Save button' });
   assert.equal(directActionTarget('Click number of files')?.target, 'number of files');
   assert.equal(directActionTarget('Reply saying Save'), null);
   assert.equal(directActionTarget('Click Save and then close'), null);
   assert.equal(hasVisualCues('Click the red icon at the top right'), true);
+  assert.equal(hasVisualCues('Read the chart'), true);
+  assert.equal(hasVisualCues('Take a screenshot'), true);
   assert.equal(hasVisualCues('Click Save'), false);
   assert.equal(similarity('Save', 'Save'), 1);
   assert.ok(similarity('Save', 'Safe') < 0.90);

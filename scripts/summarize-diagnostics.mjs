@@ -32,6 +32,43 @@ function summarize(values) {
   };
 }
 
+function targetBelow(summary, targetMs) {
+  if (summary.count === 0) return null;
+  return summary.p95Ms < targetMs;
+}
+
+function targetUnder1000Ms(summary) {
+  return targetBelow(summary, 1000);
+}
+
+function diagnosticRoute(timing) {
+  const route = typeof timing.route === 'string' ? timing.route.toLowerCase() : '';
+  if (route === 'fast-path') return 'fastPath';
+  if (route === 'text' || route === 'uia-text') return 'geminiText';
+  if (route === 'vision') return 'geminiVision';
+  return 'unknown';
+}
+
+function summarizeActionRoutes(timings) {
+  const groups = { fastPath: [], geminiText: [], geminiVision: [], unknown: [] };
+  for (const timing of timings) groups[diagnosticRoute(timing)].push(timing.final);
+  const latestGroups = { fastPath: [], geminiText: [], geminiVision: [], unknown: [] };
+  for (const timing of timings) {
+    if (Number.isFinite(timing.latest) && timing.latest >= 0) {
+      latestGroups[diagnosticRoute(timing)].push(timing.latest);
+    }
+  }
+  const byRoute = {};
+  for (const route of Object.keys(groups)) {
+    const finalIntentToAction = summarize(groups[route]);
+    byRoute[route] = {
+      finalIntentToAction: { ...finalIntentToAction, targetUnder1000Ms: targetUnder1000Ms(finalIntentToAction) },
+      latestStimulusToAction: summarize(latestGroups[route]),
+    };
+  }
+  return byRoute;
+}
+
 const entries = (await readdir(resolve(directory), { withFileTypes: true }))
   .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
   .map((entry) => entry.name)
@@ -74,7 +111,13 @@ for (const name of entries) {
     }
     fileClicks += 1;
     const key = `${timing.commandId ?? ''}:${timing.intentAt ?? ''}:${timing.actionAt ?? ''}`;
-    if (!timings.has(key)) timings.set(key, { final: value, latest: Number(timing.latestStimulusToActionMs) });
+    if (!timings.has(key)) {
+      timings.set(key, {
+        final: value,
+        latest: Number(timing.latestStimulusToActionMs),
+        route: typeof timing.route === 'string' ? timing.route : '',
+      });
+    }
   }
   perFile.push({
     file: name,
@@ -91,11 +134,13 @@ if (!perFile.length) {
   throw new Error(`No live skydive-diagnostics-v1 files found in ${directory}. Dry-run and unknown-mode evidence is always excluded.`);
 }
 
-const finalValues = [...timings.values()].map((timing) => timing.final);
-const latestValues = [...timings.values()]
+const uniqueTimings = [...timings.values()];
+const finalValues = uniqueTimings.map((timing) => timing.final);
+const latestValues = uniqueTimings
   .map((timing) => timing.latest)
   .filter((value) => Number.isFinite(value) && value >= 0);
 const finalSummary = summarize(finalValues);
+const routeSummary = summarizeActionRoutes(uniqueTimings);
 const result = {
   kind: 'skydive-diagnostics-summary-v1',
   generatedAt: new Date().toISOString(),
@@ -105,13 +150,25 @@ const result = {
   invalidTimingCount,
   invalidJsonFiles,
   percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]',
-  concurrentSuccessfulClicks: {
-    finalIntentToAction: { ...finalSummary, targetUnder1000Ms: finalSummary.p95Ms !== null && finalSummary.p95Ms < 1000 },
+  acceptanceGate: {
+    target: 'Gemini text and vision each require finalIntentToAction p95 < 1000 ms; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass.',
+    fastPathUnder80Ms: targetBelow(routeSummary.fastPath.finalIntentToAction, 80),
+    geminiText: targetUnder1000Ms(routeSummary.geminiText.finalIntentToAction),
+    geminiVision: targetUnder1000Ms(routeSummary.geminiVision.finalIntentToAction),
+  },
+  unclassifiedClickCount: routeSummary.unknown.finalIntentToAction.count,
+  concurrentSuccessfulClicksByRoute: routeSummary,
+  concurrentSuccessfulClicksAllRoutesSecondary: {
+    finalIntentToAction: { ...finalSummary, targetUnder1000Ms: targetUnder1000Ms(finalSummary) },
     latestStimulusToAction: summarize(latestValues),
+    note: 'Secondary context only. Fast-path samples can mask Gemini p95; use concurrentSuccessfulClicksByRoute for the gate.',
   },
   perFile,
   notes: [
     'Only ok=true click executor acknowledgements are aggregated; rejected/failed actions are not latent successes.',
+    'Routes are reported independently: fastPath, geminiText (text and legacy uia-text), geminiVision, and unknown. Missing route is unknown, never assumed fast or text.',
+    'Gemini text and vision have independent p95 < 1000 ms gates; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass. The pooled total is secondary context only.',
+    'Resolve unclassifiedClickCount before acceptance; missing or unrecognized route metadata is never reassigned to a faster route.',
     'Action timings are deduplicated by commandId + intentAt + actionAt across repeated exports.',
     'Frame transport samples are reported per file because cumulative exports cannot be pooled without double-counting.',
     'Input acknowledgement is not task success. Merge manual task-outcome and wrong-click labels before acceptance.',

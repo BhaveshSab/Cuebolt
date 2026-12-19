@@ -24,7 +24,7 @@ lines.on('line', (line) => {
       foregroundHwnd: '42',
       foregroundProcessId: 123,
       capturedAt: Date.now(),
-      truncated: false,
+      ...(process.env.FAKE_NATIVE_OMIT_TRUNCATED ? {} : { truncated: false }),
       elements: [{
         id: 'deploy-button', automationId: 'deploy-button', name: 'Deploy', label: 'Deploy',
         controlType: process.env.FAKE_NATIVE_CONTROL_TYPE || 'Button',

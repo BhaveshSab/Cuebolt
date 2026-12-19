@@ -141,6 +141,21 @@ test('a stale intent/UI after approval prevents any native click request', { ski
   }
 });
 
+test('native ok response without explicit acknowledgement is not a successful action', { skip }, async (t) => {
+  logFixture(t);
+  process.env.FAKE_NATIVE_OMIT_ACK = '1';
+  t.after(() => { delete process.env.FAKE_NATIVE_OMIT_ACK; });
+  const actions: unknown[] = [];
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true,
+    (...args) => actions.push(args));
+  try {
+    await assert.rejects(executor.execute(command(), frame()), /omitted explicit input acknowledgement/);
+    assert.equal(actions.length, 0, 'no success receipt may be emitted for an unacknowledged response');
+  } finally {
+    executor.close();
+  }
+});
+
 test('native stale responses retain StaleCommandError semantics', { skip }, async (t) => {
   logFixture(t);
   const executor = new WindowsNativeExecutor(fakePath, ['stale-button'], false, async () => true);
@@ -198,6 +213,39 @@ test('native snapshot normalizes qualified UIA control metadata without trusting
     const snapshot = await executor.snapshot();
     assert.equal(snapshot.scene.elements[0].kind, 'button');
     assert.equal(snapshot.scene.elements[0].controlType, 'System.Windows.Automation.ControlType.Button');
+  } finally {
+    executor.close();
+  }
+});
+
+test('native full-UIA capture and click phase timings remain explicit and validated', { skip }, async (t) => {
+  const log = logFixture(t);
+  const executor = new WindowsNativeExecutor(
+    fakePath, ['deploy-button'], false, async () => true, () => undefined, () => undefined,
+    { fullUiaTree: true },
+  );
+  try {
+    const snapshot = await executor.snapshot();
+    assert.equal(snapshot.fullUiaTree, true);
+    assert.equal(snapshot.visitedCount, 1);
+    const capture = await executor.capture!();
+    assert.equal(capture.width, 1);
+    assert.equal(capture.height, 1);
+    assert.ok(capture.jpeg.length > 0);
+    assert.equal(capture.jpeg[0], 0xff);
+    const currentFrame = { ...frame(), scene: snapshot.scene, semanticHash: snapshot.semanticHash };
+    const currentCommand: Command = {
+      ...command(), semanticHash: snapshot.semanticHash,
+      timing: { streamId: 'native-stream', commandIndex: 0, multiStep: false, parsedAt: Date.now() },
+    };
+    await executor.execute(currentCommand, currentFrame);
+    assert.equal(currentCommand.timing?.nativeSnapshotMs, 1.25);
+    assert.equal(currentCommand.timing?.nativeValidationMs, 0.5);
+    assert.equal(currentCommand.timing?.nativeSendInputMs, 0.25);
+    assert.equal(currentCommand.timing?.nativeTotalMs, 2);
+    const click = requests(log).find((entry) => entry.type === 'click');
+    assert.equal(click.fullUia, true);
+    assert.equal(requests(log)[0].fullUia, true);
   } finally {
     executor.close();
   }

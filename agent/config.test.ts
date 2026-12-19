@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadConfig } from './config';
+import { benchmarkDryRunRequested, loadBenchmarkConfig, loadConfig } from './config';
 
 const ENV_KEYS = [
   'AGENT_DRY_RUN', 'AGENT_PAIRING_CODE', 'AGENT_PORT', 'AGENT_ALLOWED_TARGETS',
@@ -26,6 +26,29 @@ function isolatedEnv(run: () => void): void {
     }
   }
 }
+
+test('real benchmark config remains live and retains the live pairing guard', () => {
+  isolatedEnv(() => {
+    process.env.AGENT_DRY_RUN = 'true';
+    process.env.AGENT_PAIRING_CODE = '0123456789abcdef';
+    assert.equal(loadBenchmarkConfig().dryRun, false);
+    process.env.AGENT_PAIRING_CODE = 'short';
+    assert.throws(() => loadBenchmarkConfig(), /Live mode requires an AGENT_PAIRING_CODE/);
+  });
+});
+
+test('real benchmark CLI separately refuses explicit and default dry-run mode', () => {
+  isolatedEnv(() => {
+    process.env.AGENT_DRY_RUN = 'true';
+    process.env.AGENT_PAIRING_CODE = '0123456789abcdef';
+    assert.equal(benchmarkDryRunRequested(), true);
+    assert.equal(loadBenchmarkConfig().dryRun, false, 'live validation still uses readConfig(false)');
+    process.env.AGENT_DRY_RUN = 'false';
+    assert.equal(benchmarkDryRunRequested(), false);
+    delete process.env.AGENT_DRY_RUN;
+    assert.equal(benchmarkDryRunRequested(), true, 'unset defaults to safe dry-run and must be explicit for the real CLI');
+  });
+});
 
 test('unset or blank Gemini output tokens defer to the model adapter', () => {
   isolatedEnv(() => {

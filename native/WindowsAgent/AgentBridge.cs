@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -86,6 +87,8 @@ internal sealed class SnapshotResult
     public uint ForegroundProcessId { get; init; }
     public long CapturedAt { get; init; }
     public bool Truncated { get; set; }
+    public bool FullUiaTree { get; init; }
+    public int VisitedCount { get; set; }
     public List<ElementSnapshot> Elements { get; } = [];
 }
 
@@ -96,6 +99,11 @@ internal sealed class ClickResult
     public required string SemanticHash { get; init; }
     public int X { get; init; }
     public int Y { get; init; }
+    public double SnapshotMs { get; init; }
+    public double ValidationMs { get; init; }
+    public double SendInputMs { get; init; }
+    public double TotalMs { get; init; }
+    public long AcknowledgedAt { get; init; }
 }
 
 /// <summary>Bounded UI Automation snapshots and fail-closed native click commits.</summary>
@@ -118,8 +126,9 @@ internal sealed class AgentBridge(TargetPolicy policy)
         "Invoke", "Toggle", "SelectionItem", "Value", "ExpandCollapse",
     };
 
-    public SnapshotResult Snapshot()
+    public SnapshotResult Snapshot(bool fullUiaTree = false)
     {
+        fullUiaTree |= policy.FullUiaTree;
         IntPtr hwnd = NativeMethods.GetForegroundWindow();
         if (hwnd == IntPtr.Zero) throw new InvalidOperationException("No foreground window is available");
         if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsIconic(hwnd))
@@ -138,6 +147,7 @@ internal sealed class AgentBridge(TargetPolicy policy)
             ForegroundHwnd = hwnd.ToInt64().ToString(),
             ForegroundProcessId = processId,
             CapturedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            FullUiaTree = fullUiaTree,
         };
 
         int virtualLeft = NativeMethods.GetSystemMetrics(NativeMethods.SmXVirtualScreen);
@@ -179,7 +189,11 @@ internal sealed class AgentBridge(TargetPolicy policy)
                 string controlType = element.Current.ControlType.ProgrammaticName;
                 string[] patterns = SupportedPatterns(element);
                 bool interactive = IsInteractive(controlType, patterns);
-                if (id.Length is > 0 and <= 128 && usableBounds && enabled && !offscreen && interactive)
+                // Full-UIA mode exposes structural/disabled nodes for diagnosis;
+                // it does not make them executable. Normal mode retains the
+                // interactive, enabled, on-screen prompt candidate boundary.
+                if (id.Length is > 0 and <= 128 && usableBounds &&
+                    (fullUiaTree || (enabled && !offscreen && interactive)))
                 {
                     result.Elements.Add(new ElementSnapshot
                     {
@@ -222,6 +236,7 @@ internal sealed class AgentBridge(TargetPolicy policy)
             }
         }
 
+        result.VisitedCount = visited;
         var deduplicated = Deduplicate(result.Elements);
         result.Elements.Clear();
         result.Elements.AddRange(deduplicated);
@@ -235,15 +250,21 @@ internal sealed class AgentBridge(TargetPolicy policy)
         return result;
     }
 
-    public ClickResult Click(string targetId, string expectedHash, string? compactId = null)
+    public CaptureResult CaptureJpeg() => ScreenCapture.CaptureForeground();
+
+    public ClickResult Click(string targetId, string expectedHash, string? compactId = null, bool fullUiaTree = false)
     {
+        var totalTimer = Stopwatch.StartNew();
         if (!policy.IsAllowed(targetId)) throw new UnauthorizedAccessException("Target is not in the native allowlist");
         if (expectedHash.Length != 64) throw new StaleCommandException("A current semantic hash is required before input");
         byte[] expected;
         try { expected = Convert.FromHexString(expectedHash); }
         catch (FormatException) { throw new StaleCommandException("Semantic hash is not valid hex"); }
 
-        SnapshotResult fresh = Snapshot();
+        var snapshotTimer = Stopwatch.StartNew();
+        SnapshotResult fresh = Snapshot(fullUiaTree);
+        snapshotTimer.Stop();
+        var validationTimer = Stopwatch.StartNew();
         if (fresh.Truncated) throw new StaleCommandException("Refusing input from an incomplete or unstable UI snapshot");
         if (!CryptographicOperations.FixedTimeEquals(expected, Convert.FromHexString(fresh.SemanticHash)))
             throw new StaleCommandException("Stale click rejected: foreground UI semantic hash changed");
@@ -278,8 +299,23 @@ internal sealed class AgentBridge(TargetPolicy policy)
                 NativeMethods.GetForegroundWindow().ToInt64().ToString() != fresh.ForegroundHwnd)
                 throw new StaleCommandException("Final pre-input fence failed");
 
+            validationTimer.Stop();
+            var sendInputTimer = Stopwatch.StartNew();
             NativeInput.Click(x, y);
-            return new ClickResult { TargetId = targetId, SemanticHash = fresh.SemanticHash, X = x, Y = y };
+            sendInputTimer.Stop();
+            totalTimer.Stop();
+            return new ClickResult
+            {
+                TargetId = targetId,
+                SemanticHash = fresh.SemanticHash,
+                X = x,
+                Y = y,
+                SnapshotMs = snapshotTimer.Elapsed.TotalMilliseconds,
+                ValidationMs = validationTimer.Elapsed.TotalMilliseconds,
+                SendInputMs = sendInputTimer.Elapsed.TotalMilliseconds,
+                TotalMs = totalTimer.Elapsed.TotalMilliseconds,
+                AcknowledgedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
         }
         catch (ElementNotAvailableException error)
         {

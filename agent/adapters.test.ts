@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES } from '../src/shared/realProtocol';
 import type { IntentState, ScreenFrame } from '../src/engine/types';
 import { DeepgramStt, deepgramConnectionUrl } from './DeepgramStt';
@@ -198,6 +199,7 @@ test('Gemini adapter converts inline media and emits only complete parsed comman
   const sse = `data: ${JSON.stringify(payload)}\n\ndata: ${JSON.stringify(second)}\n\n`;
   let requestBody: any;
   let usage: number | undefined;
+  const timings: any[] = [];
   const fetchImpl: typeof fetch = async (_url, init) => {
     requestBody = JSON.parse(String(init?.body));
     return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
@@ -208,6 +210,7 @@ test('Gemini adapter converts inline media and emits only complete parsed comman
     cachedContent: 'cachedContents/test',
     fetchImpl,
     onUsage: (value) => { usage = value.totalTokens; },
+    onTiming: (timing) => timings.push(timing),
   });
   const frame: ScreenFrame = {
     frameId: 1,
@@ -227,6 +230,10 @@ test('Gemini adapter converts inline media and emits only complete parsed comman
   assert.equal(requestBody.cachedContent, 'cachedContents/test');
   assert.equal(requestBody.contents[0].parts[1].inlineData.mimeType, 'image/jpeg');
   assert.equal(requestBody.contents[0].parts[1].inlineData.data, 'AQID');
+  assert.equal(timings.at(-1).mediaIncluded, true);
+  assert.equal(timings.at(-1).mediaBytes, 3);
+  assert.equal(timings.at(-1).mediaMimeType, 'image/jpeg');
+  assert.equal(timings.at(-1).mediaSha256, createHash('sha256').update(Buffer.from([1, 2, 3])).digest('hex'));
 });
 
 test('early Gemini stream termination cancels the body and is not recorded as successful completion', async () => {

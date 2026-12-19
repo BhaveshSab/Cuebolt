@@ -9,16 +9,38 @@ export interface NativeSnapshot {
   capturedAt: number;
   foregroundHwnd?: string;
   truncated?: boolean;
+  fullUiaTree?: boolean;
+  visitedCount?: number;
+}
+
+export interface NativeSnapshotOptions {
+  fullUiaTree?: boolean;
+}
+
+export interface NativeCapture {
+  jpeg: Uint8Array;
+  width: number;
+  height: number;
+  capturedAt: number;
+  foregroundHwnd?: string;
+  foregroundWindow?: string;
+  captureMs: number;
 }
 
 export interface NativeSnapshotProvider {
   ping(): Promise<void>;
-  snapshot(): Promise<NativeSnapshot>;
+  snapshot(options?: NativeSnapshotOptions): Promise<NativeSnapshot>;
+  capture?(): Promise<NativeCapture>;
   close(): void;
 }
 
 export type ApprovalHandler = (command: Command) => Promise<boolean>;
 export type NativeFence = (command: Command, frame: ScreenFrame) => void;
+
+export interface WindowsNativeExecutorOptions {
+  /** Diagnostics-only full tree; the exact allowlist remains mandatory. */
+  fullUiaTree?: boolean;
+}
 
 interface PendingRequest {
   resolve: (value: any) => void;
@@ -41,6 +63,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     private readonly approvalHandler: ApprovalHandler,
     private readonly onAction: (command: Command, ok: boolean, detail: string) => void = () => undefined,
     private readonly assertCurrent: NativeFence = () => undefined,
+    private readonly options: WindowsNativeExecutorOptions = {},
   ) {
     if (!executablePath) throw new Error('WINDOWS_AGENT_PATH is required');
     if (!allowedTargets.length || allowedTargets.length > 64 || allowedTargets.some((target) => !target || target.length > 128)) {
@@ -51,7 +74,9 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
   private ensureChild(): ChildProcessWithoutNullStreams {
     if (this.failure) throw this.failure;
     if (this.child) return this.child;
-    const child = spawn(this.executablePath, ['--allowed-targets', JSON.stringify(this.allowedTargets)], {
+    const args = ['--allowed-targets', JSON.stringify(this.allowedTargets)];
+    if (this.options.fullUiaTree) args.push('--full-uia');
+    const child = spawn(this.executablePath, args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -126,8 +151,9 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     if (response.protocol !== 1) throw new Error('Native agent returned an unsupported protocol version');
   }
 
-  async snapshot(): Promise<NativeSnapshot> {
-    const response = await this.request<any>('snapshot', {});
+  async snapshot(options: NativeSnapshotOptions = {}): Promise<NativeSnapshot> {
+    const fullUiaTree = options.fullUiaTree ?? this.options.fullUiaTree ?? false;
+    const response = await this.request<any>('snapshot', { fullUia: fullUiaTree });
     if (typeof response.semanticHash !== 'string' || !/^[a-f0-9]{64}$/.test(response.semanticHash)) {
       throw new Error('Native snapshot returned an invalid semantic hash');
     }
@@ -167,9 +193,13 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     }).filter((element: UiElement) => element.id && element.rect.width > 0 && element.rect.height > 0);
     return {
       semanticHash: response.semanticHash,
-      capturedAt: Date.now(),
+      // Preserve the helper's capture clock when supplied; host receipt time is
+      // only a fallback for older helpers, not a substitute for capture time.
+      capturedAt: optionalFinite(response.capturedAt) ?? Date.now(),
       foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
       truncated: response.truncated,
+      fullUiaTree: response.fullUiaTree === true,
+      visitedCount: optionalFinite(response.visitedCount),
       scene: {
         name: 'windows-live',
         title: String(response.foregroundWindow ?? 'Windows foreground window').slice(0, 512),
@@ -183,6 +213,32 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
         elements,
         status: response.truncated === false ? 'idle' : 'warning',
       },
+    };
+  }
+
+  async capture(): Promise<NativeCapture> {
+    const startedAt = Date.now();
+    const response = await this.request<any>('capture', {}, 15_000);
+    if (response.mimeType !== 'image/jpeg' || typeof response.jpegBase64 !== 'string' || response.jpegBase64.length > 12_000_000) {
+      throw new Error('Native capture returned an invalid JPEG payload');
+    }
+    const width = Number(response.width);
+    const height = Number(response.height);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || width > 4096 || height > 4096) {
+      throw new Error('Native capture returned invalid dimensions');
+    }
+    const jpeg = Buffer.from(response.jpegBase64, 'base64');
+    if (!jpeg.length || jpeg.length > 8 * 1024 * 1024 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+      throw new Error('Native capture returned malformed JPEG bytes');
+    }
+    return {
+      jpeg: new Uint8Array(jpeg),
+      width,
+      height,
+      capturedAt: optionalFinite(response.capturedAt) ?? Date.now(),
+      foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
+      foregroundWindow: typeof response.foregroundWindow === 'string' ? response.foregroundWindow.slice(0, 512) : undefined,
+      captureMs: Math.max(0, Date.now() - startedAt),
     };
   }
 
@@ -225,16 +281,19 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     if (command.type !== 'click' || command.xy) throw new Error('Only allowlisted id-based click, wait, and screenshot commands are enabled');
 
     this.assertCurrent(command, frame);
+    const approvalStartedAt = Date.now();
     if (this.requireApproval && !(await this.approvalHandler(command))) {
       this.onAction(command, false, 'Rejected by operator');
       throw new Error('Action rejected by operator');
     }
+    if (command.timing) command.timing.approvalMs = Math.max(0, Date.now() - approvalStartedAt);
     // Approval is an await: re-fence the latest intent and UI before requesting input.
     this.assertCurrent(command, frame);
     const target = this.resolveTarget(command, frame);
     if (!target || !this.allowedTargets.includes(uiaIdentity(target))) {
       throw new Error('Compact target no longer resolves to the exact allowlisted UIA identity');
     }
+    const nativeStartedAt = Date.now();
     const response = await this.request<any>('click', {
       // The model only ever sees the compact id. The trusted host maps it back
       // to the original UIA identity immediately before the native request.
@@ -243,9 +302,21 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
         ? String(target.compactId)
         : (target.id === uiaIdentity(target) ? undefined : target.id),
       expectedHash: command.semanticHash,
+      fullUia: this.options.fullUiaTree === true,
     }, 10_000);
+    if (command.timing) {
+      command.timing.nativeSnapshotMs = optionalFinite(response.snapshotMs);
+      command.timing.nativeValidationMs = optionalFinite(response.validationMs);
+      command.timing.nativeSendInputMs = optionalFinite(response.sendInputMs);
+      command.timing.nativeTotalMs = optionalFinite(response.totalMs) ?? Math.max(0, Date.now() - nativeStartedAt);
+    }
     // The helper independently takes a fresh snapshot, checks the same hash and
     // foreground window, hit-tests the target, and fences again before SendInput.
+    // `ok` only means the JSON request succeeded; input acknowledgement must be
+    // explicit. There is no acknowledgement polling or sleep in this path.
+    if (response.acknowledged !== true) {
+      throw new Error('Native click response omitted explicit input acknowledgement');
+    }
     this.onAction(command, true, `Native input acknowledged at ${response.x},${response.y}; application result not yet verified`);
   }
 

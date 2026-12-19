@@ -23,6 +23,8 @@ import {
   uiaIdentity,
 } from '../src/engine/perception';
 import { PersistentHttp2Transport } from './PersistentHttp2Transport';
+import { completeCommandStream, type CommandTiming } from '../src/engine/telemetry';
+import { abortableDelay, isAbortError } from '../src/engine/async';
 
 const COMMAND_TYPES = new Set<CommandType>([
   'click', 'dblclick', 'rclick', 'type', 'key', 'hotkey', 'scroll', 'wait', 'screenshot', 'need_vision',
@@ -146,6 +148,54 @@ export interface GeminiUsage {
   trafficType?: string;
 }
 
+const USAGE_NUMBER_KEYS = [
+  'promptTokens', 'cachedContentTokens', 'candidatesTokens', 'totalTokens',
+  'promptTokenCount', 'candidatesTokenCount', 'totalTokenCount',
+] as const;
+
+/** Add one provider attempt's usage without manufacturing missing values. */
+export function accumulateGeminiUsage(total: GeminiUsage, delta: GeminiUsage): GeminiUsage {
+  for (const key of USAGE_NUMBER_KEYS) {
+    const value = delta[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      total[key] = (total[key] ?? 0) + value;
+    }
+  }
+  const hasThoughts = Object.hasOwn(delta, 'thoughtsTokenCount') || Object.hasOwn(delta, 'thoughtsTokens');
+  const rawThoughts = delta.thoughtsTokenCount !== undefined ? delta.thoughtsTokenCount : delta.thoughtsTokens;
+  const alreadyUnknown = total.thoughtsTokenCountDerived === null;
+  if (!hasThoughts || delta.thoughtsTokenCountDerived === null) {
+    // An omitted provider field is unknown, not zero. Once any attempt is
+    // unknown, later numeric attempts cannot make the session total exact.
+    delete total.thoughtsTokens;
+    delete total.thoughtsTokenCount;
+    total.thoughtsTokenCountDerived = null;
+  } else if (rawThoughts === null) {
+    total.thoughtsTokens = null;
+    total.thoughtsTokenCount = null;
+    total.thoughtsTokenCountDerived = alreadyUnknown ? null : false;
+  } else if (typeof rawThoughts === 'number' && Number.isFinite(rawThoughts)) {
+    if (!alreadyUnknown && total.thoughtsTokens !== null && total.thoughtsTokenCount !== null) {
+      total.thoughtsTokens = (total.thoughtsTokens ?? 0) + rawThoughts;
+      total.thoughtsTokenCount = (total.thoughtsTokenCount ?? 0) + rawThoughts;
+      total.thoughtsTokenCountDerived = false;
+    }
+  }
+  if (delta.trafficType) total.trafficType = delta.trafficType;
+  return total;
+}
+
+export interface GeminiRequestAttempt {
+  attempt: number;
+  startedAt: number;
+  firstTokenAt?: number;
+  firstCommandAt?: number;
+  streamCompletedAt?: number;
+  httpStatus?: number;
+  usage?: GeminiUsage;
+  error?: string;
+}
+
 export type GeminiRoute = 'text' | 'vision';
 export type GeminiVisionReason = UiAccessibilityQuality |
   'intent-visual-cue' | 'model-requested' | 'media-mode-always' | 'media-mode-never' | 'media-unavailable';
@@ -178,6 +228,10 @@ export interface GeminiRequestTiming {
   promptOmittedCount: number;
   rankMs: number;
   mediaIncluded: boolean;
+  /** Hash/length of the exact encoded image attached to this request, when present. */
+  mediaSha256?: string;
+  mediaBytes?: number;
+  mediaMimeType?: string;
   /** True when vision is included or required but unavailable/overridden. */
   needVision: boolean;
   /** Independent intent-only signal; use visionReason for UIA/model/mode causes. */
@@ -187,6 +241,14 @@ export interface GeminiRequestTiming {
   priorityRequested: boolean;
   usage?: GeminiUsage;
   error?: string;
+  /** Number of fast retries after the initial HTTP attempt. */
+  retryCount?: number;
+  attempts?: GeminiRequestAttempt[];
+  /** Trusted per-command parser/dispatch/ack timestamps for this logical stream. */
+  commandTimings?: CommandTiming[];
+  /** GenerateContent is stateless; Interactions API requests must set store=false. */
+  serverSideConversationStorage?: false;
+  streaming?: boolean;
 }
 
 export interface GeminiPromptDiagnostic {
@@ -228,6 +290,10 @@ export interface GeminiAdapterOptions {
   vertexLocation?: string;
   /** Live executor allowlist, containing original UIA identities, not compact IDs. */
   allowedTargets?: readonly string[];
+  /** Opt-in multi-object NDJSON output; default preserves one-next-action prompts. */
+  multiStep?: boolean;
+  /** Backoff before the single retry of an HTTP 503 UNAVAILABLE response. */
+  retryBackoffMs?: number;
   fetchImpl?: typeof fetch;
   now?: () => number;
   highResolutionNow?: () => number;
@@ -481,6 +547,7 @@ export class GeminiModelAdapter implements ModelAdapter {
   private readonly highResolutionNow: () => number;
   private readonly maxOutputTokens: number;
   private readonly elementLimit: number;
+  private readonly retryBackoffMs: number;
   private requestSequence = 0;
   private candidateCache: CandidateCache | null = null;
   private readonly visionRetryEpochs = new Set<string>();
@@ -492,8 +559,10 @@ export class GeminiModelAdapter implements ModelAdapter {
       throw new Error('Gemini thinkingLevel override requires a Gemini 3.x model in this adapter');
     }
     const flashLite = normalizedModelId(options.model) === 'gemini-3.5-flash-lite';
-    const defaultMaxOutputTokens = flashLite ? 48 : 512;
-    const maximumOutputTokens = flashLite ? 64 : 512;
+    const defaultMaxOutputTokens = flashLite ? (options.multiStep ? 256 : 48) : 512;
+    // The 64-token single-action cap is retained by default. An explicit
+    // multi-step benchmark needs enough budget for several NDJSON objects.
+    const maximumOutputTokens = flashLite && !options.multiStep ? 64 : 512;
     this.maxOutputTokens = options.maxOutputTokens ?? defaultMaxOutputTokens;
     if (!Number.isInteger(this.maxOutputTokens) || this.maxOutputTokens < 1 || this.maxOutputTokens > maximumOutputTokens) {
       throw new Error(`Gemini maxOutputTokens must be an integer from 1 to ${maximumOutputTokens}`);
@@ -501,6 +570,10 @@ export class GeminiModelAdapter implements ModelAdapter {
     this.elementLimit = options.elementLimit ?? DEFAULT_PROMPT_ELEMENT_LIMIT;
     if (!Number.isInteger(this.elementLimit) || this.elementLimit < 40 || this.elementLimit > 60) {
       throw new Error('Gemini elementLimit must be an integer from 40 to 60');
+    }
+    this.retryBackoffMs = options.retryBackoffMs ?? 50;
+    if (!Number.isFinite(this.retryBackoffMs) || this.retryBackoffMs < 0 || this.retryBackoffMs > 1000) {
+      throw new Error('Gemini retryBackoffMs must be between 0 and 1000');
     }
     this.fetchImpl = options.fetchImpl ?? (options.transport === 'fetch' ? fetch : undefined);
     this.allowedTargets = options.allowedTargets === undefined ? null : new Set(options.allowedTargets);
@@ -565,6 +638,22 @@ export class GeminiModelAdapter implements ModelAdapter {
       }
     }
     if (!input.signal.aborted) yield { type: 'done' };
+  }
+
+  private systemPrompt(gemini3: boolean): string {
+    const base = gemini3 ? STRICT_SYSTEM_PROMPT : SYSTEM_PROMPT;
+    if (!this.options.multiStep) return base;
+    return base
+      .replace(
+        'Select at most ONE next action from the supplied accessibility targets.',
+        'Select the complete ordered sequence of next actions from the supplied accessibility targets.',
+      )
+      .replace(
+        gemini3
+          ? 'Output one complete JSON object conforming to the request response schema, with no markdown or commentary.'
+          : 'Output only complete JSON objects, one per line, with no markdown or commentary.',
+        'Output one or more complete JSON objects as NDJSON, exactly one independent object per line, in execution order, with no markdown or commentary. Every object is validated locally before dispatch.',
+      );
   }
 
   private endpoint(): URL {
@@ -719,14 +808,19 @@ export class GeminiModelAdapter implements ModelAdapter {
     const includeEmptyLabels = includeMedia;
     const prompt = this.promptFor(input, includeEmptyLabels);
     const media = includeMedia ? mediaBase64(input.frame) : null;
+    const mediaBytes = media ? Buffer.from(media.data, 'base64') : null;
     const endpoint = this.endpoint();
     const officialVertex = isOfficialVertexHostname(endpoint.hostname);
+    const interactionsApi = endpoint.pathname.includes('/interactions') || endpoint.pathname.includes(':interactions');
     const gemini3 = isGemini3Model(model);
     const generationConfig: Record<string, unknown> = {
       temperature: 0.1,
       maxOutputTokens: this.maxOutputTokens,
     };
-    if (gemini3) {
+    if (gemini3 && !this.options.multiStep) {
+      // A single JSON response schema cannot represent an NDJSON sequence.
+      // Multi-step mode deliberately omits it and applies the same strict
+      // allowlist validation to every closed object in the local parser.
       const schema = strictResponseSchema(prompt.targetIds);
       if (officialVertex) {
         generationConfig.responseMimeType = 'application/json';
@@ -752,11 +846,14 @@ export class GeminiModelAdapter implements ModelAdapter {
     if (media) parts.push({ inlineData: { mimeType: media.mimeType, data: media.data } });
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts }],
-      systemInstruction: { parts: [{ text: gemini3 ? STRICT_SYSTEM_PROMPT : SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: this.systemPrompt(gemini3) }] },
       generationConfig,
+      // Current GenerateContent is stateless and has no server-side conversation
+      // store. If an Interactions API endpoint is introduced, explicitly disable
+      // storage and keep streaming on; never opt into store=true.
+      ...(interactionsApi ? { store: false, stream: true } : {}),
     };
     if (this.options.cachedContent) body.cachedContent = this.options.cachedContent;
-    // GenerateContent is stateless. Do not add Interactions API store/state fields.
     const serializedBody = JSON.stringify(body);
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (officialVertex) headers.authorization = `Bearer ${this.options.accessToken ?? ''}`;
@@ -766,10 +863,16 @@ export class GeminiModelAdapter implements ModelAdapter {
       throw new Error('Priority PayGo is supported only by the official Vertex endpoint');
     }
     if (this.options.priorityPayGo) {
+      // Preserve the existing priority envelope; priorityOnly is reported by
+      // the separate request-type header rather than replacing it.
       headers['X-Vertex-AI-LLM-Shared-Request-Type'] = 'priority';
       if (this.options.priorityOnly) headers['X-Vertex-AI-LLM-Request-Type'] = 'shared';
     }
 
+    const commandTimings: CommandTiming[] = [];
+    const attempts: GeminiRequestAttempt[] = [];
+    const logicalUsage: GeminiUsage = {};
+    let hasLogicalUsage = false;
     const timing: GeminiRequestTiming = {
       requestId,
       model,
@@ -782,15 +885,30 @@ export class GeminiModelAdapter implements ModelAdapter {
       promptOmittedCount: prompt.omittedCount,
       rankMs: prompt.rankMs,
       mediaIncluded: Boolean(media),
+      ...(media && mediaBytes ? {
+        mediaSha256: createHash('sha256').update(mediaBytes).digest('hex'),
+        mediaBytes: mediaBytes.byteLength,
+        mediaMimeType: media.mimeType,
+      } : {}),
       needVision: decision.needVision,
       intentRequiresVision: decision.intentRequiresVision,
       visionReason: decision.reason,
       visionRetry: decision.visionRetry,
       priorityRequested: this.options.priorityPayGo === true,
+      retryCount: 0,
+      attempts,
+      commandTimings,
+      serverSideConversationStorage: false,
+      streaming: true,
     };
     const publish = () => this.options.onTiming?.({
       ...timing,
-      usage: timing.usage ? { ...timing.usage } : undefined,
+      usage: hasLogicalUsage ? { ...logicalUsage } : undefined,
+      attempts: attempts.map((attempt) => ({
+        ...attempt,
+        usage: attempt.usage ? { ...attempt.usage } : undefined,
+      })),
+      commandTimings: commandTimings.map((commandTiming) => ({ ...commandTiming })),
     });
     const promptDiagnostic: GeminiPromptDiagnostic = {
       requestId,
@@ -806,101 +924,208 @@ export class GeminiModelAdapter implements ModelAdapter {
     if (this.options.logPrompts) console.log(`[gemini prompt ${requestId}]\n${prompt.text}`);
     publish();
 
-    const parser = new CommandStreamParser({ strict: gemini3 });
-    const dispatch = (draft: CommandDraft): ModelEvent => {
-      const command = gemini3 ? this.resolveStrictCommand(draft, input, prompt) : draft;
-      if (timing.firstCommandAt === undefined) {
-        timing.firstCommandAt = this.now();
-        timing.timeToFirstCommandMs = Math.max(0, timing.firstCommandAt - timing.startedAt);
-      }
-      if (command.type === 'need_vision') timing.needVision = true;
-      publish();
-      return {
-        type: 'command',
-        command: { ...command, route: route as ActionRoute, requestId, origin: 'model' },
+    let commandSequence = 0;
+    let finalError: unknown;
+    let completed = false;
+    for (let attemptNumber = 1; attemptNumber <= 2 && !input.signal.aborted && !completed; attemptNumber += 1) {
+      const attempt: GeminiRequestAttempt = { attempt: attemptNumber, startedAt: this.now() };
+      attempts.push(attempt);
+      timing.retryCount = attemptNumber - 1;
+      const parser = new CommandStreamParser({ strict: gemini3 });
+      const attemptCommandTimings: CommandTiming[] = [];
+      let attemptUsage: GeminiUsage = {};
+      let usageReported = false;
+      let attemptCompleted = false;
+      let retry = false;
+      let attemptError: unknown;
+
+      const reportUsage = () => {
+        if (usageReported || !Object.keys(attemptUsage).length) return;
+        usageReported = true;
+        attempt.usage = { ...attemptUsage };
+        accumulateGeminiUsage(logicalUsage, attemptUsage);
+        hasLogicalUsage = true;
+        // One callback per HTTP attempt lets AgentRuntime accumulate every
+        // request without mistaking the latest request for the session total.
+        this.options.onUsage?.({ ...attemptUsage });
       };
-    };
-
-    let streamCompleted = false;
-    try {
-      const response = this.fetchImpl
-        ? await this.fetchImpl(endpoint.toString(), {
-            method: 'POST',
-            headers,
-            body: serializedBody,
-            signal: input.signal,
-          })
-        : await this.http2.request(endpoint, {
-            method: 'POST',
-            headers,
-            body: serializedBody,
-            signal: input.signal,
-          });
-      if (!response.ok) {
-        const detail = (await response.text()).slice(0, 500);
-        throw new Error(`Gemini HTTP ${response.status}: ${detail}`);
-      }
-      if (!response.body) throw new Error('Gemini returned no response stream');
-
-      for await (const event of readSse(response.body)) {
-        if (input.signal.aborted) break;
-        if (event.promptFeedback?.blockReason) throw new Error('Gemini blocked the request');
-        const usage = event.usageMetadata;
-        if (usage) {
-          const converted: GeminiUsage = {
-            promptTokens: usage.promptTokenCount,
-            cachedContentTokens: usage.cachedContentTokenCount,
-            candidatesTokens: usage.candidatesTokenCount,
-            totalTokens: usage.totalTokenCount,
-            promptTokenCount: usage.promptTokenCount,
-            candidatesTokenCount: usage.candidatesTokenCount,
-            thoughtsTokenCountDerived: usage.thoughtsTokenCount === undefined ? null : false,
-            totalTokenCount: usage.totalTokenCount,
-            trafficType: usage.trafficType,
-          };
-          // Preserve provider-reported zero (and null) without manufacturing a
-          // zero when the provider omitted the field altogether.
-          if (usage.thoughtsTokenCount !== undefined) {
-            converted.thoughtsTokens = usage.thoughtsTokenCount;
-            converted.thoughtsTokenCount = usage.thoughtsTokenCount;
-          }
-          timing.usage = converted;
-          this.options.onUsage?.(converted);
-          publish();
+      const dispatch = (draft: CommandDraft): ModelEvent => {
+        const parsedAt = this.now();
+        const command = gemini3 ? this.resolveStrictCommand(draft, input, prompt) : draft;
+        const commandTiming: CommandTiming = {
+          streamId: input.streamId ?? requestId,
+          requestId,
+          commandIndex: commandSequence++,
+          multiStep: this.options.multiStep === true || input.multiStep === true,
+          parsedAt,
+        };
+        commandTimings.push(commandTiming);
+        attemptCommandTimings.push(commandTiming);
+        const commandAt = this.now();
+        if (attempt.firstCommandAt === undefined) attempt.firstCommandAt = commandAt;
+        if (timing.firstCommandAt === undefined) {
+          timing.firstCommandAt = commandAt;
+          timing.timeToFirstCommandMs = Math.max(0, commandAt - timing.startedAt);
         }
-        for (const candidate of event.candidates ?? []) {
-          for (const part of candidate.content?.parts ?? []) {
-            if (typeof part.text !== 'string' || part.thought === true) continue;
-            if (timing.firstTokenAt === undefined && part.text.length > 0) {
-              timing.firstTokenAt = this.now();
-              timing.ttftMs = Math.max(0, timing.firstTokenAt - timing.startedAt);
-              publish();
+        if (command.type === 'need_vision') timing.needVision = true;
+        publish();
+        return {
+          type: 'command',
+          command: { ...command, route: route as ActionRoute, requestId, origin: 'model', timing: commandTiming },
+        };
+      };
+
+      try {
+        const response = this.fetchImpl
+          ? await this.fetchImpl(endpoint.toString(), {
+              method: 'POST',
+              headers,
+              body: serializedBody,
+              signal: input.signal,
+            })
+          : await this.http2.request(endpoint, {
+              method: 'POST',
+              headers,
+              body: serializedBody,
+              signal: input.signal,
+            });
+        attempt.httpStatus = response.status;
+        if (!response.ok) {
+          const detail = (await response.text()).slice(0, 500);
+          const error = new Error(`Gemini HTTP ${response.status}: ${detail}`);
+          // Never repeat a stream after an executable object may have escaped.
+          retry = attemptNumber === 1 && commandTimings.length === 0 && isRetryableUnavailable(response.status, detail);
+          if (!retry) throw error;
+          attemptError = error;
+        } else {
+          if (!response.body) throw new Error('Gemini returned no response stream');
+          for await (const event of readSse(response.body)) {
+        if (input.signal.aborted) throw abortError(input.signal);
+          if (event.promptFeedback?.blockReason) throw new Error('Gemini blocked the request');
+            const usage = event.usageMetadata;
+            if (usage) {
+              const converted: GeminiUsage = {
+                thoughtsTokenCountDerived: usage.thoughtsTokenCount === undefined ? null : false,
+                trafficType: usage.trafficType,
+              };
+              const numericFields: Array<[keyof GeminiUsage, unknown]> = [
+                ['promptTokens', usage.promptTokenCount],
+                ['cachedContentTokens', usage.cachedContentTokenCount],
+                ['candidatesTokens', usage.candidatesTokenCount],
+                ['totalTokens', usage.totalTokenCount],
+                ['promptTokenCount', usage.promptTokenCount],
+                ['candidatesTokenCount', usage.candidatesTokenCount],
+                ['totalTokenCount', usage.totalTokenCount],
+              ];
+              for (const [key, value] of numericFields) {
+                if (typeof value === 'number') (converted as Record<string, unknown>)[key] = value;
+              }
+              // Preserve provider-reported zero (and null) without manufacturing a
+              // zero when the provider omitted the field altogether.
+              if (usage.thoughtsTokenCount !== undefined) {
+                converted.thoughtsTokens = usage.thoughtsTokenCount;
+                converted.thoughtsTokenCount = usage.thoughtsTokenCount;
+              }
+              // usageMetadata is a cumulative report for this HTTP attempt. Keep
+              // the latest report and emit it once in finally, not once per SSE event.
+              attemptUsage = converted;
             }
-            yield { type: 'delta', commandId: requestId, delta: part.text };
-            // Dispatch each complete object immediately; stream EOF is not a
-            // prerequisite for execution.
-            for (const command of parser.push(part.text)) yield dispatch(command);
+            for (const candidate of event.candidates ?? []) {
+              for (const part of candidate.content?.parts ?? []) {
+                if (typeof part.text !== 'string' || part.thought === true) continue;
+                const tokenAt = this.now();
+                if (attempt.firstTokenAt === undefined && part.text.length > 0) {
+                  attempt.firstTokenAt = tokenAt;
+                }
+                if (timing.firstTokenAt === undefined && part.text.length > 0) {
+                  timing.firstTokenAt = tokenAt;
+                  timing.ttftMs = Math.max(0, tokenAt - timing.startedAt);
+                }
+                publish();
+                yield { type: 'delta', commandId: requestId, delta: part.text };
+                // Dispatch each complete object immediately; stream EOF is not a
+                // prerequisite for execution. NDJSON and arbitrary chunk boundaries
+                // use the same bounded JSON parser.
+                for (const command of parser.push(part.text)) yield dispatch(command);
+              }
+            }
+          }
+          if (!input.signal.aborted) {
+            for (const command of parser.flush()) yield dispatch(command);
+            // Only a fully consumed, successfully parsed EOF earns a completion
+            // timestamp. Aborts, malformed SSE/JSON, and early consumer cancellation
+            // must remain distinguishable in acceptance evidence.
+            attemptCompleted = true;
+            attempt.streamCompletedAt = this.now();
+            timing.streamCompletedAt = attempt.streamCompletedAt;
+            timing.streamDurationMs = Math.max(0, attempt.streamCompletedAt - timing.startedAt);
+            completed = true;
           }
         }
+      } catch (error) {
+        attemptError = error;
+        if (!retry) {
+          attempt.error = errorMessage(error).slice(0, 500);
+          timing.error = attempt.error;
+        }
+      } finally {
+        reportUsage();
+        if (attemptCompleted && attempt.streamCompletedAt !== undefined) {
+          for (const commandTiming of attemptCommandTimings) {
+            completeCommandStream(commandTiming, attempt.streamCompletedAt);
+          }
+        }
+        publish();
       }
-      if (!input.signal.aborted) {
-        for (const command of parser.flush()) yield dispatch(command);
-        // Only a fully consumed, successfully parsed EOF earns a completion
-        // timestamp. Aborts, malformed SSE/JSON, and early consumer cancellation
-        // must remain distinguishable in acceptance evidence.
-        streamCompleted = true;
+
+      if (completed) break;
+      if (input.signal.aborted) {
+        timing.error = timing.error ?? 'Request aborted';
+        throw abortError(input.signal);
       }
-    } catch (error) {
-      timing.error = error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500);
-      throw error;
-    } finally {
-      if (streamCompleted) {
-        timing.streamCompletedAt = this.now();
-        timing.streamDurationMs = Math.max(0, timing.streamCompletedAt - timing.startedAt);
+      if (retry) {
+        attempt.error = errorMessage(attemptError).slice(0, 500);
+        publish();
+        try {
+          await abortableDelay(this.retryBackoffMs, input.signal);
+        } catch (error) {
+          if (isAbortError(error) || input.signal.aborted) break;
+          throw error;
+        }
+        continue;
       }
-      publish();
+      if (attemptError) {
+        finalError = attemptError;
+        timing.error = errorMessage(attemptError).slice(0, 500);
+        publish();
+        break;
+      }
     }
+    if (finalError) throw finalError;
   }
+}
+
+function isRetryableUnavailable(status: number, detail: string): boolean {
+  if (status !== 503) return false;
+  try {
+    const parsed = JSON.parse(detail) as { error?: { status?: unknown; message?: unknown } };
+    if (parsed.error?.status === 'UNAVAILABLE') return true;
+  } catch {
+    // Some proxies return a plain-text UNAVAILABLE response.
+  }
+  return /\bUNAVAILABLE\b/i.test(detail);
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error('Gemini request aborted');
+  error.name = 'AbortError';
+  return error;
 }
 
 export async function* readSse(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {

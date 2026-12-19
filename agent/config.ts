@@ -95,6 +95,12 @@ export interface AgentConfig {
     vertexProject?: string;
     vertexLocation?: string;
     logPrompts?: boolean;
+    /** Opt-in NDJSON mode for the real streamed benchmark; default false. */
+    multiStep?: boolean;
+    retryBackoffMs?: number;
+    minInferenceIntervalMs?: number;
+    nativePollIntervalMs?: number;
+    fullUiaTree?: boolean;
     baseUrl: string;
   };
   deepgram: {
@@ -121,7 +127,25 @@ function iceServers(): RTCIceServer[] {
 }
 
 export function loadConfig(): AgentConfig {
-  const dryRun = bool(process.env.AGENT_DRY_RUN, true);
+  return readConfig(bool(process.env.AGENT_DRY_RUN, true));
+}
+
+/**
+ * Load settings for the standalone real native benchmark. This is deliberately
+ * live-mode configuration: a dry-run environment must never be mistaken for a
+ * real provider/native measurement. The host's live pairing guard remains in
+ * force even though this CLI does not open a browser console.
+ */
+export function loadBenchmarkConfig(): AgentConfig {
+  return readConfig(false);
+}
+
+/** Separate CLI gate: loading live settings must not silently accept dry-run. */
+export function benchmarkDryRunRequested(): boolean {
+  return bool(process.env.AGENT_DRY_RUN, true);
+}
+
+function readConfig(dryRun: boolean): AgentConfig {
   const pairingCode = process.env.AGENT_PAIRING_CODE ?? '';
   if (!dryRun && pairingCode.length < 16) {
     throw new Error('Live mode requires an AGENT_PAIRING_CODE of at least 16 characters. The host refuses weak or unauthenticated live control.');
@@ -163,6 +187,11 @@ export function loadConfig(): AgentConfig {
       vertexProject: process.env.GEMINI_VERTEX_PROJECT?.trim() || undefined,
       vertexLocation: (process.env.GEMINI_VERTEX_LOCATION ?? process.env.GEMINI_REGION)?.trim().toLowerCase() || undefined,
       logPrompts: bool(process.env.GEMINI_LOG_PROMPTS, false),
+      multiStep: bool(process.env.GEMINI_MULTI_STEP, false),
+      retryBackoffMs: boundedInteger(process.env.GEMINI_RETRY_BACKOFF_MS, 50, 0, 1000, 'GEMINI_RETRY_BACKOFF_MS'),
+      minInferenceIntervalMs: boundedInteger(process.env.GEMINI_MIN_INFERENCE_INTERVAL_MS, 500, 0, 60_000, 'GEMINI_MIN_INFERENCE_INTERVAL_MS'),
+      nativePollIntervalMs: boundedInteger(process.env.NATIVE_POLL_INTERVAL_MS, 500, 50, 60_000, 'NATIVE_POLL_INTERVAL_MS'),
+      fullUiaTree: bool(process.env.NATIVE_FULL_UIA_TREE, false),
       baseUrl: geminiBaseUrl(),
     },
     deepgram: {

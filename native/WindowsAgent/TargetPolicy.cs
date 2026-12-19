@@ -6,9 +6,12 @@ internal sealed class TargetPolicy
 {
     private readonly HashSet<string> allowed;
 
-    private TargetPolicy(IEnumerable<string> targets)
+    public bool FullUiaTree { get; }
+
+    private TargetPolicy(IEnumerable<string> targets, bool fullUiaTree)
     {
         allowed = new HashSet<string>(targets, StringComparer.Ordinal);
+        FullUiaTree = fullUiaTree;
     }
 
     public static TargetPolicy Parse(string[] args)
@@ -23,7 +26,8 @@ internal sealed class TargetPolicy
             throw new ArgumentException("Every allowlist target must be 1–128 printable characters");
         if (values.Distinct(StringComparer.Ordinal).Count() != values.Length)
             throw new ArgumentException("Allowlist target ids must be unique");
-        return new TargetPolicy(values);
+        bool fullUiaTree = Array.IndexOf(args, "--full-uia") >= 0 || Array.IndexOf(args, "--full-uia-tree") >= 0;
+        return new TargetPolicy(values, fullUiaTree);
     }
 
     public bool IsAllowed(string targetId) => allowed.Contains(targetId);

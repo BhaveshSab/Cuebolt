@@ -7,6 +7,13 @@ import {
   monotonicNow,
 } from './async';
 import {
+  completeCommandStream,
+  markCommandDispatched,
+  markCommandExecutorStarted,
+  markCommandQueued,
+  type CommandTiming,
+} from './telemetry';
+import {
   AudioChunk,
   Command,
   CommandDraft,
@@ -23,11 +30,20 @@ import {
 
 interface ActiveInference {
   controller: AbortController;
+  streamId: string;
   uiVersion: number;
   semanticHash: string;
   intentRevision: number;
   startedAt: number;
   promise: Promise<void>;
+}
+
+interface StreamEpoch {
+  streamId: string;
+  uiVersion: number;
+  semanticHash: string;
+  intentRevision: number;
+  multiStep: boolean;
 }
 
 /**
@@ -42,6 +58,12 @@ export function commandStaleReason(
   if (!frame || !intent) return 'no current perception state';
   if (!intent.final) return 'intent is still interim';
   if (command.intentRevision !== intent.revision) return 'intent epoch changed';
+  // A frame-insensitive operation in an authorized multi-step stream still
+  // belongs to that stream's UI epoch. This is intentionally stricter than the
+  // legacy single-action wait behavior.
+  if (command.timing?.multiStep && (command.uiVersion !== frame.uiVersion || command.semanticHash !== frame.semanticHash)) {
+    return 'multi-step UI epoch changed';
+  }
   if (command.frameSensitive !== false && command.uiVersion !== frame.uiVersion) {
     return `UI v${command.uiVersion} → v${frame.uiVersion}`;
   }
@@ -70,10 +92,14 @@ export class CueboltEngine {
   private readonly now: () => number;
   private readonly minInferenceIntervalMs: number;
   private readonly allowPostActionUiInference: boolean;
+  private readonly streamedMultiStep: boolean;
   private readonly onEvent?: (event: EngineEvent) => void;
   private readonly stats: EngineStats = defaultStats();
 
   private active: ActiveInference | null = null;
+  private streamSequence = 0;
+  private readonly streamEpochs = new Map<string, StreamEpoch>();
+  private readonly invalidatedStreamIds = new Set<string>();
   private running = false;
   private started = false;
   private lastInferenceAt = Number.NEGATIVE_INFINITY;
@@ -96,6 +122,7 @@ export class CueboltEngine {
     this.now = options.now ?? monotonicNow;
     this.minInferenceIntervalMs = options.minInferenceIntervalMs ?? 500;
     this.allowPostActionUiInference = options.allowPostActionUiInference ?? false;
+    this.streamedMultiStep = options.streamedMultiStep ?? false;
     this.actionQueue = new AsyncQueue<Command>(options.actionQueueLimit ?? 64);
     this.onEvent = options.onEvent;
   }
@@ -143,9 +170,17 @@ export class CueboltEngine {
             uiVersion: this.active.uiVersion,
             intentRevision: this.active.intentRevision,
             startedAt: this.active.startedAt,
+            streamId: this.active.streamId,
           }
         : null,
+      actionQueueSize: this.actionQueue.size,
     };
+  }
+
+  /** Trusted host re-fence, including multi-step stream invalidation. */
+  commandFenceReason(command: Command): string | null {
+    const snapshot = this.getSnapshot();
+    return this.streamInvalidationReason(command) ?? commandStaleReason(command, snapshot.frame, snapshot.intent);
   }
 
   async stop(): Promise<void> {
@@ -181,6 +216,7 @@ export class CueboltEngine {
 
       previousHash = frame.semanticHash;
       previousUiVersion = frame.uiVersion;
+      this.invalidateChangedMultiStepStreams();
       this.stats.framesAccepted += 1;
       this.emit('frame', `UI v${frame.uiVersion} · frame #${frame.frameId} accepted`, 'neutral');
       this.lastFrameChangeVersion = this.changes.notify();
@@ -231,6 +267,7 @@ export class CueboltEngine {
         updatedAt: chunk.at ?? this.now(),
       };
       this.intentSlot.replace(next);
+      this.invalidateChangedMultiStepStreams();
       this.stats.intentRevisions += 1;
       this.emit(
         'intent',
@@ -386,15 +423,30 @@ export class CueboltEngine {
       }
 
       const controller = new AbortController();
-      const snapshot: ModelInput = { frame, intent, signal: controller.signal };
+      const streamId = `stream-${++this.streamSequence}`;
+      const snapshot: ModelInput = {
+        frame,
+        intent,
+        signal: controller.signal,
+        streamId,
+        multiStep: this.streamedMultiStep,
+      };
       const active = {
         controller,
+        streamId,
         uiVersion: frame.uiVersion,
         semanticHash: frame.semanticHash,
         intentRevision: intent.revision,
         startedAt: this.now(),
       } as ActiveInference;
 
+      this.rememberStreamEpoch({
+        streamId,
+        uiVersion: frame.uiVersion,
+        semanticHash: frame.semanticHash,
+        intentRevision: intent.revision,
+        multiStep: this.streamedMultiStep,
+      });
       this.active = active;
       this.lastInferenceAt = active.startedAt;
       this.stats.inferencesStarted += 1;
@@ -417,6 +469,107 @@ export class CueboltEngine {
           if (this.active === active) this.active = null;
         });
     }
+  }
+
+  private rememberStreamEpoch(epoch: StreamEpoch): void {
+    this.streamEpochs.delete(epoch.streamId);
+    this.streamEpochs.set(epoch.streamId, epoch);
+    while (this.streamEpochs.size > 256) {
+      const oldest = this.streamEpochs.keys().next().value;
+      if (oldest === undefined) break;
+      this.streamEpochs.delete(oldest);
+    }
+  }
+
+  /**
+   * Multi-step commands share one authorization epoch. Once its UI or intent
+   * changes, every not-yet-executed command from that stream is fail-closed,
+   * including frame-insensitive waits. Single-next-action streams retain their
+   * historical behavior and are still protected by commandStaleReason().
+   */
+  private invalidateChangedMultiStepStreams(): void {
+    const frame = this.frameSlot.value;
+    const intent = this.intentSlot.value;
+    for (const epoch of this.streamEpochs.values()) {
+      if (!epoch.multiStep || this.invalidatedStreamIds.has(epoch.streamId)) continue;
+      const uiChanged = !frame || frame.uiVersion !== epoch.uiVersion || frame.semanticHash !== epoch.semanticHash;
+      const intentChanged = !intent?.final || intent.revision !== epoch.intentRevision;
+      if (!uiChanged && !intentChanged) continue;
+      const reason = intentChanged ? 'intent epoch changed' : 'UI version changed';
+      // Remove pending work immediately instead of leaving aborted commands in
+      // front of newer intent epochs. The currently executing command is not in
+      // this queue and is still protected by the post-await/native fences.
+      const removed = this.invalidatePendingStream(epoch.streamId, epoch.multiStep, reason);
+      this.emit(
+        'drop',
+        `stream ${epoch.streamId} invalidated · ${reason}; ${removed.length} queued command(s) aborted`,
+        'warning',
+      );
+    }
+  }
+
+  /** Mark an epoch before draining it so later parser events fail closed too. */
+  private invalidatePendingStream(streamId: string, multiStep: boolean, reason: string): Command[] {
+    if (!multiStep) return [];
+    this.invalidatedStreamIds.add(streamId);
+    while (this.invalidatedStreamIds.size > 256) {
+      const oldest = this.invalidatedStreamIds.values().next().value;
+      if (oldest === undefined) break;
+      this.invalidatedStreamIds.delete(oldest);
+    }
+    const removed = this.actionQueue.removeWhere((command) => command.timing?.streamId === streamId);
+    for (const command of removed) this.recordInvalidatedCommand(command, reason);
+    return removed;
+  }
+
+  private invalidateCommandSuccessors(command: Command, reason: string): void {
+    const timing = command.timing;
+    if (timing?.streamId) this.invalidatePendingStream(timing.streamId, timing.multiStep, reason);
+  }
+
+  private markCommandInvalidated(command: Command, reason: string): void {
+    const timing = command.timing;
+    if (timing) {
+      // The first invalidation observation is the meaningful epoch boundary.
+      if (timing.invalidatedAt === undefined) timing.invalidatedAt = this.now();
+      if (timing.invalidationReason === undefined) timing.invalidationReason = reason;
+    }
+    this.notifyCommandTiming(command, 'dropped');
+  }
+
+  private recordInvalidatedCommand(command: Command, reason: string): void {
+    this.markCommandInvalidated(command, reason);
+    this.stats.commandsStale += 1;
+    this.finishLocalAttempt(command, 'failed', false);
+    this.emit('drop', `stale ${command.type} dropped · ${reason}`, 'warning');
+  }
+
+  private recordInvalidCommand(command: Command, reason: string): void {
+    this.markCommandInvalidated(command, reason);
+    this.stats.commandsInvalid += 1;
+    this.finishLocalAttempt(command, 'failed', true);
+    this.emit('drop', `invalid ${command.type} dropped · ${reason}`, 'warning');
+  }
+
+  private notifyCommandTiming(command: Command, phase: Parameters<NonNullable<EngineOptions['onCommandTiming']>>[1]): void {
+    this.options.onCommandTiming?.(command, phase);
+  }
+
+  private streamInvalidationReason(command: Command): string | null {
+    const timing = command.timing;
+    if (!timing?.multiStep || !timing.streamId) return null;
+    if (this.invalidatedStreamIds.has(timing.streamId)) {
+      return `stream ${timing.streamId} invalidated by UI/intent change`;
+    }
+    const epoch = this.streamEpochs.get(timing.streamId);
+    const frame = this.frameSlot.value;
+    const intent = this.intentSlot.value;
+    if (!epoch) return null;
+    if (!intent?.final || intent.revision !== epoch.intentRevision) return 'intent epoch changed';
+    if (!frame || frame.uiVersion !== epoch.uiVersion || frame.semanticHash !== epoch.semanticHash) {
+      return 'UI version changed';
+    }
+    return null;
   }
 
   private shouldSuppressFencedIntent(intent: IntentState): boolean {
@@ -515,25 +668,72 @@ export class CueboltEngine {
   }
 
   private enqueueCommand(command: Command): boolean {
+    // Validate before the early handoff for honest dispatch telemetry. The
+    // execute loop repeats this check after queueing and after every executor
+    // await, so this is not a replacement for the existing safety fence.
+    const frame = this.frameSlot.value;
+    let valid = false;
+    try {
+      valid = Boolean(frame && (this.options.executor.validate?.(command, frame) ?? true));
+    } catch (error) {
+      this.emit('drop', `validation error · ${errorMessage(error)}`, 'warning');
+    }
+    if (!valid) {
+      const reason = 'target unavailable or unsupported operation';
+      this.recordInvalidCommand(command, reason);
+      this.invalidateCommandSuccessors(command, reason);
+      return false;
+    }
     const pushed = this.actionQueue.push(command);
     if (!pushed) {
       this.finishLocalAttempt(command, 'failed', true);
       this.stats.queueDropped += 1;
+      this.notifyCommandTiming(command, 'dropped');
       this.emit('drop', `action queue full · dropped ${command.id}`, 'warning');
+      return false;
     }
-    return pushed;
+    const dispatchedAt = this.now();
+    markCommandQueued(command, dispatchedAt);
+    markCommandDispatched(command, dispatchedAt);
+    this.notifyCommandTiming(command, 'queued');
+    this.notifyCommandTiming(command, 'dispatched');
+    return true;
   }
 
   private async runInference(input: ModelInput): Promise<void> {
+    const streamTimings: CommandTiming[] = [];
+    const streamCommands: Command[] = [];
+    let commandIndex = 0;
     for await (const event of this.options.model.stream(input)) {
       if (input.signal.aborted || !this.running) break;
       if (event.type === 'delta') {
         // Delta events are observable in the UI, but are never executable.
         continue;
       }
+      if (event.type === 'done') {
+        // Gemini records the provider EOF itself. This fallback gives other
+        // adapters the same diagnostics without mislabeling aborts as EOF.
+        const completedAt = this.now();
+        for (const timing of streamTimings) completeCommandStream(timing, completedAt);
+        for (const command of streamCommands) this.notifyCommandTiming(command, 'streamCompleted');
+        // EOF is a hard boundary. A broken adapter must not be able to emit an
+        // executable object after the stream has been marked complete.
+        break;
+      }
       if (event.type !== 'command') continue;
 
       const command = this.fenceCommand(event.command, input, 'model');
+      streamCommands.push(command);
+      this.notifyCommandTiming(command, 'parsed');
+      const timing = command.timing!;
+      if (timing.commandIndex < 0) timing.commandIndex = commandIndex;
+      commandIndex += 1;
+      streamTimings.push(timing);
+      const invalidated = this.streamInvalidationReason(command);
+      if (invalidated) {
+        this.recordInvalidatedCommand(command, invalidated);
+        continue;
+      }
       this.stats.commandsStreamed += 1;
       this.emit('command', `${command.type} · ${command.label} · complete`, 'neutral');
       // The execute loop can run this now; it does not wait for stream completion.
@@ -542,6 +742,16 @@ export class CueboltEngine {
   }
 
   private fenceCommand(draft: CommandDraft, input: ModelInput, origin: 'local' | 'model'): Command {
+    const now = this.now();
+    const timing: CommandTiming = draft.timing ?? {
+      streamId: input.streamId ?? `local-${this.streamSequence}`,
+      requestId: origin === 'local' ? undefined : draft.requestId,
+      // Model ordinals are assigned by runInference; -1 distinguishes an
+      // engine-created timing from a trusted adapter-supplied ordinal.
+      commandIndex: origin === 'model' ? -1 : 0,
+      multiStep: origin === 'model' && input.multiStep === true,
+      parsedAt: now,
+    };
     return {
       ...draft,
       // Trusted routing metadata is assigned here, never accepted from model
@@ -549,13 +759,14 @@ export class CueboltEngine {
       origin,
       route: origin === 'local' ? 'fast-path' : draft.route ?? 'model',
       requestId: origin === 'local' ? undefined : draft.requestId,
+      timing,
       frameId: input.frame.frameId,
       uiVersion: input.frame.uiVersion,
       semanticHash: input.frame.semanticHash,
       intentRevision: input.intent.revision,
       intentAt: input.intent.updatedAt,
       frameAt: input.frame.capturedAt,
-      completedAt: this.now(),
+      completedAt: now,
     };
   }
 
@@ -594,12 +805,12 @@ export class CueboltEngine {
       if (!this.running) break;
       const frame = this.frameSlot.value;
       const intent = this.intentSlot.value;
-      const staleReason = commandStaleReason(command, frame, intent);
+      const staleReason = this.streamInvalidationReason(command) ?? commandStaleReason(command, frame, intent);
 
       if (staleReason) {
-        this.stats.commandsStale += 1;
+        this.recordInvalidatedCommand(command, staleReason);
+        this.invalidateCommandSuccessors(command, staleReason);
         this.finishLocalAttempt(command, 'failed', true);
-        this.emit('drop', `stale ${command.type} dropped · ${staleReason}`, 'warning');
         continue;
       }
 
@@ -625,23 +836,36 @@ export class CueboltEngine {
         this.emit('drop', `validation error · ${errorMessage(error)}`, 'warning');
       }
       if (!valid) {
-        this.stats.commandsInvalid += 1;
-        this.finishLocalAttempt(command, 'failed', true);
-        this.emit('drop', `invalid ${command.type} dropped · target unavailable or unsupported operation`, 'warning');
+        const reason = 'target unavailable or unsupported operation';
+        this.recordInvalidCommand(command, reason);
+        this.invalidateCommandSuccessors(command, reason);
         continue;
       }
 
+      // dispatchedAt was recorded at the validated bounded-queue handoff.
+      // Record the actual invocation separately so queueing delay is visible.
+      const executorStartedAt = this.now();
+      if (command.timing && command.timing.dispatchedAt === undefined) {
+        markCommandDispatched(command, executorStartedAt);
+        this.notifyCommandTiming(command, 'dispatched');
+      }
+      markCommandExecutorStarted(command, executorStartedAt);
+      this.notifyCommandTiming(command, 'executorStarted');
       this.emit('execute', `${command.type} · ${command.label}`, 'live');
       try {
         await this.options.executor.execute(command, frame!);
+        // Executor return means only that the call returned. Trusted executors
+        // report input acknowledgement through their explicit action callback;
+        // the engine must not turn an arbitrary return into native evidence.
         // Spatial executors must repeat their own fence after every await: a click
         // is allowed to change the UI, so the engine cannot use the old UI version
         // as a post-condition here. Intent changes are still always fatal.
         const currentIntent = this.intentSlot.value;
         if (!currentIntent?.final || currentIntent.revision !== command.intentRevision) {
-          this.stats.commandsStale += 1;
+          const reason = 'post-execution fence · intent epoch changed';
+          this.recordInvalidatedCommand(command, reason);
+          this.invalidateCommandSuccessors(command, reason);
           this.finishLocalAttempt(command, 'failed', true);
-          this.emit('drop', 'post-execution fence · intent epoch changed', 'warning');
           continue;
         }
         this.recordCompletedClick(command);
@@ -667,11 +891,16 @@ export class CueboltEngine {
       } catch (error) {
         if (error instanceof Error && error.name === 'StaleCommandError') {
           this.stats.commandsStale += 1;
+          this.markCommandInvalidated(command, error.message);
+          this.invalidateCommandSuccessors(command, error.message);
           this.suppressFencedIntent(command);
           this.emit('drop', `execution fence · ${error.message}`, 'warning');
         } else {
+          const reason = `execution failed · ${errorMessage(error)}`;
           this.stats.executionErrors += 1;
-          this.emit('drop', `execution failed · ${errorMessage(error)}`, 'warning');
+          this.markCommandInvalidated(command, reason);
+          this.invalidateCommandSuccessors(command, reason);
+          this.emit('drop', reason, 'warning');
         }
         this.finishLocalAttempt(command, 'failed', true);
       }

@@ -67,13 +67,16 @@ internal static class Program
                         response["protocol"] = 1;
                         break;
                     case "snapshot":
-                        Add(response, bridge.Snapshot());
+                        Add(response, bridge.Snapshot(OptionalBoolean(root, "fullUia") ?? false));
+                        break;
+                    case "capture":
+                        Add(response, bridge.CaptureJpeg());
                         break;
                     case "click":
                         string targetId = RequiredString(root, "targetId");
                         string expectedHash = RequiredString(root, "expectedHash");
                         string? compactId = OptionalString(root, "compactId");
-                        Add(response, bridge.Click(targetId, expectedHash, compactId));
+                        Add(response, bridge.Click(targetId, expectedHash, compactId, OptionalBoolean(root, "fullUia") ?? false));
                         break;
                     default:
                         response["ok"] = false;
@@ -108,6 +111,13 @@ internal static class Program
         if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind == JsonValueKind.Null) return null;
         if (value.ValueKind != JsonValueKind.String) throw new JsonException($"{name} must be a string");
         return value.GetString() ?? "";
+    }
+
+    private static bool? OptionalBoolean(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind is JsonValueKind.True or JsonValueKind.False) return value.GetBoolean();
+        throw new JsonException($"{name} must be a boolean");
     }
 
     private static void Add(JsonObject response, object payload)

@@ -39,6 +39,18 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
     return dropped;
   }
 
+  /** Remove matching pending values without disturbing the active consumer. */
+  removeWhere(predicate: (value: T) => boolean): T[] {
+    const removed: T[] = [];
+    const retained: T[] = [];
+    for (const value of this.values) {
+      if (predicate(value)) removed.push(value);
+      else retained.push(value);
+    }
+    this.values = retained;
+    return removed;
+  }
+
   close(): void {
     this.closed = true;
     this.values = [];

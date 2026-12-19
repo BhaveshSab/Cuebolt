@@ -534,7 +534,8 @@ export class RealAgentClient {
 
   private addEvent(kind: string, message: string, tone: RealEvent['tone']): void {
     const event = { id: ++this.eventId, at: Date.now(), kind, message, tone };
-    this.update({ events: [...this.snapshot.events.slice(-79), event] });
+    // Retain 500 events for diagnostics; the UI still renders only the tail.
+    this.update({ events: [...this.snapshot.events.slice(-499), event] });
   }
 
   private update(patch: Partial<RealSnapshot>): void {

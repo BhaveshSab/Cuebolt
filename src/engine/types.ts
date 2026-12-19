@@ -1,3 +1,5 @@
+import type { CommandTiming, CommandTimingPhase } from './telemetry';
+
 export type CommandType =
   | 'click'
   | 'dblclick'
@@ -121,6 +123,8 @@ export interface CommandDraft {
   route?: ActionRoute;
   requestId?: string;
   origin?: 'local' | 'model';
+  /** Trusted adapter/engine telemetry; parseCommand never accepts this from JSON. */
+  timing?: CommandTiming;
 }
 
 export interface Command extends CommandDraft {
@@ -142,6 +146,10 @@ export interface ModelInput {
   frame: ScreenFrame;
   intent: IntentState;
   signal: AbortSignal;
+  /** Trusted engine identity used to invalidate a multi-step stream as one epoch. */
+  streamId?: string;
+  /** Opt-in NDJSON multi-step pipeline; the default remains one next action. */
+  multiStep?: boolean;
 }
 
 export interface ModelAdapter {
@@ -199,7 +207,9 @@ export interface EngineSnapshot {
   frame: ScreenFrame | null;
   intent: IntentState | null;
   stats: EngineStats;
-  activeInference: { uiVersion: number; intentRevision: number; startedAt: number } | null;
+  activeInference: { uiVersion: number; intentRevision: number; startedAt: number; streamId?: string } | null;
+  /** Number of complete commands waiting for the execute loop. */
+  actionQueueSize?: number;
 }
 
 export type TranscribeAdapter = (
@@ -225,6 +235,10 @@ export interface EngineOptions {
    * The virtual demo can opt in to its legacy visual replanning behavior.
    */
   allowPostActionUiInference?: boolean;
+  /** Enable NDJSON multi-step invalidation across queued commands; default false. */
+  streamedMultiStep?: boolean;
+  /** Trusted diagnostics only; never supplied by model JSON. */
+  onCommandTiming?: (command: Command, phase: CommandTimingPhase) => void;
   onEvent?: (event: EngineEvent) => void;
 }
 

@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AgentRuntime } from './AgentRuntime';
+import type { AgentConfig } from './config';
+import type { Command } from '../src/engine/types';
+import { completeCommandStream } from '../src/engine/telemetry';
+
+const config = (): AgentConfig => ({
+  host: '127.0.0.1', port: 0, dryRun: true, pairingCode: '', serveConsole: false, iceServers: [],
+  gemini: { apiKey: '', model: '', baseUrl: 'https://generativelanguage.googleapis.com' },
+  deepgram: { apiKey: '', model: 'nova-3', endpointingMs: 300, utteranceEndMs: 1000 },
+  windowsAgentPath: '', allowedTargets: [], requireApproval: true,
+});
+
+test('runtime accumulates usage and exports retry/command/executor timing by request identity', async () => {
+  const runtime = new AgentRuntime(config());
+  const internal = runtime as any;
+  const generation = internal.lifecycleGeneration;
+  internal.recordUsage(generation, { promptTokenCount: 10, totalTokenCount: 12, thoughtsTokenCountDerived: null });
+  internal.recordUsage(generation, { promptTokenCount: 20, totalTokenCount: 22, thoughtsTokenCountDerived: null });
+  assert.equal(runtime.getMetrics().usage.promptTokenCount, 30);
+  assert.equal(runtime.getMetrics().usage.totalTokenCount, 34);
+  assert.equal(runtime.getMetrics().usage.thoughtsTokenCountDerived, null);
+
+  const command: Command = {
+    id: 'gemini-1', type: 'click', target: '1', label: 'One', frameSensitive: true,
+    frameId: 1, uiVersion: 1, semanticHash: 'a'.repeat(64), intentRevision: 1,
+    intentAt: 100, frameAt: 100, completedAt: 110, requestId: 'request-A', origin: 'model', route: 'text',
+    timing: { streamId: 'stream-A', requestId: 'request-A', commandIndex: 0, multiStep: true, parsedAt: 110, dispatchedAt: 111 },
+  };
+  internal.recordProviderTiming(generation, {
+    requestId: 'request-A', model: 'gemini-3.5-flash-lite', route: 'text', startedAt: 100,
+    promptBytes: 1, promptSha256: 'a'.repeat(64), promptTargetCount: 1, promptEligibleCount: 1,
+    promptOmittedCount: 0, rankMs: 0, mediaIncluded: false, needVision: false,
+    intentRequiresVision: false, visionReason: 'clean', visionRetry: false, priorityRequested: false,
+    retryCount: 1, commandTimings: [{ ...command.timing! }],
+  });
+  completeCommandStream(command.timing!, 150);
+  internal.recordCommandTiming(command, 'dispatched');
+  internal.recordAction(command, true, 'acknowledged');
+  const metrics = runtime.getMetrics();
+  assert.equal(metrics.providerRequests.length, 1);
+  assert.equal(metrics.providerRequests[0].retryCount, 1);
+  assert.equal(metrics.providerRequests[0].commandTimings?.length, 1);
+  const exported = metrics.providerRequests[0].commandTimings![0];
+  assert.equal(exported.parsedAt, 110);
+  assert.equal(exported.dispatchedAt, 111);
+  assert.equal(exported.streamCompletedAt, 150);
+  assert.equal(exported.deltaBeforeStreamEndMs, 39);
+  assert.ok(Number.isFinite(exported.executorAckAt));
+  assert.equal(metrics.actionTimings[0].requestId, 'request-A');
+  assert.equal(metrics.actionTimings[0].deltaBeforeStreamEndMs, 39);
+  assert.equal(metrics.commandTimings.length, 1);
+
+  const phases: string[] = [];
+  const originalRecord = internal.recordCommandTiming.bind(internal);
+  internal.recordCommandTiming = (command: Command, phase: string) => {
+    phases.push(phase);
+    originalRecord(command, phase);
+  };
+  const failedCommand: Command = {
+    ...command,
+    id: 'gemini-2', requestId: 'request-B',
+    timing: { streamId: 'stream-B', requestId: 'request-B', commandIndex: 0, multiStep: true, parsedAt: 110 },
+  };
+  internal.recordAction(failedCommand, false, 'rejected by test');
+  assert.deepEqual(phases, ['dropped'], 'a failed action is not an executor acknowledgement phase');
+  const failedAction = runtime.getMetrics().actionTimings.at(-1);
+  assert.ok(failedAction);
+  assert.equal(failedAction.ok, false);
+  assert.equal(failedAction.executorAckAt, undefined);
+  await runtime.stop();
+});
+
+test('late provider snapshots update action rows without regressing first timing observations', async () => {
+  const runtime = new AgentRuntime(config());
+  const internal = runtime as any;
+  const generation = internal.lifecycleGeneration;
+  const now = Date.now();
+  const command: Command = {
+    id: 'gemini-1', type: 'click', target: '1', label: 'One', frameSensitive: true,
+    frameId: 1, uiVersion: 1, semanticHash: 'a'.repeat(64), intentRevision: 1,
+    intentAt: now - 100, frameAt: now - 100, completedAt: now - 30,
+    requestId: 'request-late', origin: 'model', route: 'text',
+    timing: {
+      streamId: 'stream-late', requestId: 'request-late', commandIndex: 0,
+      multiStep: true, parsedAt: now - 30, dispatchedAt: now - 20,
+    },
+  };
+  const request = {
+    requestId: 'request-late', model: 'gemini-3.5-flash-lite', route: 'text', startedAt: now - 100,
+    promptBytes: 1, promptSha256: 'a'.repeat(64), promptTargetCount: 1, promptEligibleCount: 1,
+    promptOmittedCount: 0, rankMs: 0, mediaIncluded: false, needVision: false,
+    intentRequiresVision: false, visionReason: 'clean', visionRetry: false,
+    priorityRequested: false, retryCount: 0, streaming: true, serverSideConversationStorage: false,
+    usage: { totalTokens: 12 },
+    attempts: [{ attempt: 1, startedAt: now - 100 }],
+    commandTimings: [{ ...command.timing! }],
+  };
+  internal.recordProviderTiming(generation, request);
+  internal.recordAction(command, true, 'explicit test acknowledgement');
+  assert.equal(runtime.getMetrics().actionTimings[0].streamCompletedAt, undefined);
+
+  const completedAt = now + 100;
+  completeCommandStream(command.timing!, completedAt);
+  internal.recordProviderTiming(generation, {
+    ...request,
+    streamCompletedAt: completedAt,
+    commandTimings: [{ ...command.timing! }],
+  });
+  let metrics = runtime.getMetrics();
+  assert.equal(metrics.actionTimings[0].streamCompletedAt, completedAt);
+  assert.equal(metrics.actionTimings[0].deltaBeforeStreamEndMs, completedAt - (now - 20));
+
+  internal.recordProviderTiming(generation, {
+    ...request,
+    startedAt: now - 999,
+    streamCompletedAt: now + 50,
+    streamDurationMs: 0,
+    usage: undefined,
+    attempts: [],
+    commandTimings: [{
+      streamId: 'stream-late', requestId: 'request-late', commandIndex: 0,
+      multiStep: true, parsedAt: 1, dispatchedAt: 2, streamCompletedAt: now + 50,
+    }],
+  });
+  metrics = runtime.getMetrics();
+  const action = metrics.actionTimings[0];
+  const exported = metrics.providerRequests[0];
+  assert.equal(action.parsedAt, now - 30);
+  assert.equal(action.dispatchedAt, now - 20);
+  assert.equal(action.streamCompletedAt, completedAt);
+  assert.equal(action.deltaBeforeStreamEndMs, completedAt - (now - 20));
+  assert.equal(metrics.commandTimings[0].streamCompletedAt, completedAt);
+  assert.equal(exported.startedAt, now - 100);
+  assert.equal(exported.streamCompletedAt, completedAt);
+  assert.equal(exported.streamDurationMs, 200);
+  assert.deepEqual(exported.usage, { totalTokens: 12 });
+  assert.equal(exported.attempts?.length, 1);
+  assert.equal(exported.commandTimings?.[0].parsedAt, now - 30);
+  await runtime.stop();
+});

@@ -2,7 +2,9 @@
 
 Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce evidence, not to click “pass” regardless of the result.
 
-> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. Provider stream timing fields and mocked transport tests exist, but there is **not** a validated real same-model sequential benchmark or on-device provider/native acceptance run. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark or mocked request tests.
+> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. A real same-model sequential/concurrent CLI and comparator now exist, but **no real paired Windows/provider run or on-device acceptance run has been recorded**. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark, injected drivers, fake-native fixtures, or mocked request tests.
+
+**Current working-tree hardening checkpoint (2026-12-18):** TypeScript and the production build passed (42 modules), with **38/38 engine/diagnostic**, **79/79 agent**, and **5/5 synthetic comparator** tests. The CLI help and dry-run refusal paths were exercised. The current C# Release build passed with **0 warnings/errors** using `/home/user/.cache/dotnet/dotnet`; it has not run on a physical Windows desktop. No physical 34-element UIA run, real JPEG/provider hash-parity run, or verified `mediaIncluded:true` provider run exists. The positive 34-element test is explicitly a fake fixture. Record actual HEAD/status and rerun everything on Windows before citing these results as accepted.
 
 **Runbook checkpoint:** updated 2026-12-18 for the generic-click/adapter-hardening refactor published at the existing GitHub remote; run `git remote get-url origin` to identify it. Record the actual `git rev-parse HEAD` with your evidence rather than assuming a branch name identifies the tested source. The refactor's Linux automated result is **64/64**; the Windows, physical-device, live-provider, task-quality, fresh-clone, and new real-latency gates below remain unrun unless you execute them and save the evidence.
 
@@ -80,12 +82,14 @@ For the **Test 5 corrections**, use a checkout newer than `8d9727d…` that cont
 npm run build
 npm test
 npm run agent:test
+npm run benchmark:compare:test
 $env:AGENT_TEST_STUN = "off"
 npm run agent:test:webrtc
 ```
 
 Expected counts depend on the exact revision; record actual output rather than assuming either row:
 
+- **Current hardening working tree (2026-12-18):** Linux build passed with 42 modules; **38/38 engine/diagnostic**, **79/79 agent**, and **5/5 comparator** tests passed. The current C# Release build also passed with 0 warnings/errors. These counts are not expected Windows runtime results and do not include WebRTC, physical devices, or live providers. Record actual output for the exact checkout rather than reusing this bullet after further edits.
 - **Published refactor `aa94827…`:** build succeeds; **22 engine passed**; agent **41 total / 34 passed + 7 skipped** on Windows; local Node WebRTC **1 passed** when host ICE candidates work. Total **57 passed + 7 skipped / 64 total**. The refactor's Linux checkpoint ran all fake-native tests and passed **64/64** (22 engine + 41 agent + 1 WebRTC).
 - **Published latency-routing revision:** the observed Linux sandbox requested commands passed **23/23 engine** and **47/47 agent** (**70/70**, no skips), and the build passed; WebRTC was not rerun. Expected Windows result if every applicable test passes is **23 engine passed**, agent **47 total / 39 passed + 8 skipped**, and WebRTC **1 passed** when local ICE works: **63 passed + 8 skipped / 71 total** across the three test commands. The eight skips are the POSIX fake-helper fixture tests; the dry-run executor fence still runs. Real Windows helper checks remain the manual steps below.
 - **Published compact-ID correction:** the observed Linux sandbox requested commands passed **23/23 engine** and **49/49 agent** (**72/72**, no skips), and the build passed; WebRTC was not rerun. Expected Windows result if every applicable test passes is **23 engine passed**, agent **49 total / 41 passed + 8 skipped**, and WebRTC **1 passed** when local ICE works: **65 passed + 8 skipped / 73 total** across the three test commands. These counts do not close live schema acceptance or the manual Windows/provider gates.
@@ -322,7 +326,7 @@ For same-PC target control, use voice rather than typed instructions: focusing t
 
 ## 7. Execute the functional acceptance tests
 
-After every test, select **Export diagnostics** and save the JSON in a new trial folder. Exports omit JPEG bytes and credentials but may contain transcripts/UI text.
+After every test, select **Export JSON** and save it in a new trial folder; also select **Export JSONL** when you need event/metric/timing records independently. Exports omit binary media and credentials but may contain transcripts/UI text. The latency summarizer reads JSON, not JSONL.
 
 | Test | Procedure | Pass evidence |
 | --- | --- | --- |
@@ -352,12 +356,13 @@ After every test, select **Export diagnostics** and save the JSON in a new trial
 
 ## 8. Measure real concurrent latency
 
-**Retention and timing definitions:** diagnostics are bounded snapshots, not a durable audit log. They retain the last **80 browser events, 256 frame-transport samples, 256 frame-encode samples, 256 action timings, 256 provider-request timings, 256 local-route diagnostics, and 128 engine latency samples**; older samples are overwritten. Frame/audio drop-reason objects are cumulative counters, not sample arrays. Runtime metrics omit JPEG media before control-channel serialization. Export after every trial and at least every 200 actions in a long trial so overlapping exports can be deduplicated without losing earlier actions. Use only the final export for cumulative counters.
+**Retention and timing definitions:** diagnostics are bounded snapshots, not a durable audit log. They retain the last **500 browser events, 256 frame-transport samples, 256 frame-encode samples, 256 action timings, 256 provider-request timings, 256 local-route diagnostics, 4,096 command-timing identities, and 128 engine latency samples**; older records are overwritten. Frame/audio drop-reason objects are cumulative counters, not sample arrays. Runtime metrics omit JPEG media before control-channel serialization. Export after every trial and at least every 200 actions in a long trial so overlapping exports can be deduplicated without losing earlier actions. Use only the final export for cumulative counters. JSONL includes independent browser-event, capture/audio, runtime-counter, usage, route, engine, action, provider-request, and command-timing records; it is not an unlimited host log and is not accepted by `diagnostics:summary`.
 
 - `intentAt` is host receipt of the final intent/transcript, not the start of speech.
 - `commandCompletedAt` is when the complete command is parsed and fenced.
-- `actionAt` is the executor callback/acknowledgement; `finalIntentToActionMs = actionAt − intentAt`.
+- `actionAt` is the explicit executor callback/acknowledgement; `finalIntentToActionMs = actionAt − intentAt`. A bare executor return is not acknowledgement, and native clicks require `acknowledged:true`.
 - `latestStimulusToActionMs = actionAt − max(intentAt, frameAt)` for the frame/intent used by that command.
+- `deltaBeforeStreamEndMs = streamCompletedAt − dispatchedAt`; negative means validated queue handoff followed EOF. `done` is a hard consumption boundary. First-observed event timestamps survive incremental snapshot merges, while queue/executor/stream-derived durations are recomputed.
 - `frameTransportMs` is corrected browser capture timestamp to host packet receipt; it includes browser draw/async JPEG encode/readback/packet construction plus send/host scheduling. It is not pure network or end-to-end latency, and its definition was not changed.
 - `frameEncodeMs` covers browser `drawImage` through JPEG blob readback and packet construction, excluding WebRTC send/host receipt. Use it with `framesDroppedByReason`, `audioDroppedByReason`, and host `audioPacketsDroppedByReason` during the repeated UI-churn run; see [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the old-counter limits.
 - The summarizer aggregates only `ok: true` click timings. Failed, rejected, stale, and no-action trials do not appear in those percentiles, so always report the latency sample count and manual task-success rate together to avoid survivorship bias.
@@ -421,10 +426,30 @@ total                    = finalIntentToActionMs
 
 The second segment can include action-queue wait, approval, native snapshot/fencing, and input. Do not remove approval or safety checks merely to improve the number.
 
+## 8A. Execute the real paired Calculator CLI
+
+This procedure sends **real provider requests and real native input**. Use a dedicated harmless Calculator desktop, build the current C# helper first, and record the exact HEAD/status. Set `AGENT_DRY_RUN=false` explicitly; unset/true dry-run settings are refused. The loader still enforces the live pairing-code guard. Use exactly `gemini-3.5-flash-lite`, the published helper path, live provider credentials, and exact original UIA allowlist identities.
+
+For `--full-uia`, supply exactly **34 unique allowlisted eligible targets**. The runner refuses missing/unverified/truncated snapshots, a non-Calculator foreground title, partial UIA, or a target-count mismatch. The fake 34-element fixture is not a substitute. Automated input additionally requires `AGENT_REQUIRE_APPROVAL=false` and the explicit `--allow-unattended-input` flag; keep approval enabled unless you accept that controlled-demo risk.
+
+Run both modes with identical settings and iteration count. If testing vision, pass `--vision` to both commands:
+
+```powershell
+npm run benchmark:real -- --mode=sequential --iterations=30 --full-uia --allow-unattended-input --out=./benchmarks/real-sequential.json
+npm run benchmark:real -- --mode=concurrent --iterations=30 --full-uia --allow-unattended-input --out=./benchmarks/real-concurrent.json
+npm run benchmark:compare -- ./benchmarks/real-sequential.json ./benchmarks/real-concurrent.json --readme=README.md --out=./benchmarks/real-comparison.json
+```
+
+Each runner writes and flushes both JSON and a JSONL sidecar before setting its exit status. Exit `2` means a technical/evidence gate failed; inspect the artifact rather than rerunning blindly. `technicalGatePassed` requires a real contract, complete acknowledged runs, native JPEG metadata, requested provider media SHA-256/route parity, and requested full-UIA/prompt parity. It does **not** verify Calculator task success. `taskComplete` remains `null` and `taskSuccessVerified` remains `false`; add independent visible-outcome labels separately.
+
+The comparator fails closed on configuration or allowlist/adapter/native-contract mismatch. It uses nearest-rank percentiles, keeps failed/no-action trials in the pass-rate denominator, limits paired savings to finite pairs, and marks usage deltas non-exact when usage is omitted. Requested vision without provider `mediaIncluded:true` and `route:"vision"` evidence is a warning, not a pass.
+
+README contains one ordered `REAL-BENCHMARK-COMPARISON:START`/`END` pair. The comparator replaces only that block; duplicate/misordered markers fail, and if both markers are absent it appends a block. The checked-in block currently says no real paired result exists. Do not replace it with simulated or synthetic fixture output.
+
 ## 9. Conditions that still cannot be marked passed
 
-- **Real same-model sequential baseline:** only the scripted sequential benchmark exists. A real mode must wait for the full model stream before execution and use the same live model/frame/intent/executor, with alternating concurrent/sequential order and raw results. Do not compare live concurrent results with the simulated sequential number.
-- **Rigorous live full-stream timing:** command/action and provider `streamCompletedAt` fields exist and are mocked-test covered. The timestamp is exported only for successful EOF/parser completion, not aborts/errors/early termination. No real provider run has validated execution-before-stream-end behavior; do not claim it from timestamps alone.
+- **Real same-model sequential baseline:** the real CLI now implements full-stream buffering before sequential execution and incremental concurrent dispatch with the same live driver, but it has **not been run on Windows/provider infrastructure**. Execute section 8A with identical settings and retain raw results. Do not compare live concurrent results with the simulated sequential number or injected fixtures.
+- **Rigorous live full-stream timing:** command/action and provider `streamCompletedAt` fields exist and are mocked-test covered. The timestamp is exported only for successful EOF/parser completion, not aborts/errors/early termination; `done` stops further command consumption. No real provider run has validated execution-before-stream-end behavior or provider/native media hash parity; do not claim either from timestamps or fake fixtures alone.
 - **Route-specific latency, token, media-routing, and quality gates:** local <80 ms, Gemini text and vision p95 <1,000 ms each, candidates <=30, raw provider thoughts = 0 (omitted is unknown), clean-small-UIA text/no-JPEG routing, bounded vision escalation, duplicates = 0, sustained FPS, and dense prompt-token flatness still require representative on-PC evidence. Mocked requests, microbenchmarks, and the simulated paired benchmark cannot close them.
 - **Live compact-ID/schema acceptance:** the corrected request bodies and failure regressions are mocked-test covered, but no live Gemini 3.5 Flash-Lite request has accepted the new schema in this continuation. Rerun the reported six-call text-only workload on Windows, save exact prompts/raw responses and frame ID mappings, and require zero invalid drops and zero wrong clicks before closing the Live Test 2 failure. Historical token counts alone do not identify the raw payloads.
 - **Typing, keyboard, hotkeys, scrolling, double-click, right-click, shell, or arbitrary-coordinate actions:** not implemented; only allowlisted id-based click/wait/screenshot are accepted, and diagnostic parser drafts do not change that boundary.
@@ -448,7 +473,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. Timed result identities use stream `start` plus scalar/array `channel_index`; identical text at a new stream position can be intentional, while untimed messages use the conservative legacy fallback. |
 | Approval always stale on one PC | Expected foreground-focus constraint. Use a second-device HTTPS console or accept that same-PC approved control of another app is not validated. |
 | Low capture FPS | Record encoded/dropped counters, resolution, scaling, browser load, and other running apps; do not report the 30 FPS timer setting as measured FPS. |
-| Summarizer finds no files | Use newly exported `cuebolt-diagnostics-v1` files, check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
+| Summarizer finds no files | Use newly exported JSON `cuebolt-diagnostics-v1` files, not JSONL; check the directory, and remember dry-run/unknown-mode files are always excluded. Resolve `invalidJsonFiles`. |
 | p95 too high | Use the timing decomposition above, STT endpointing, frame transport, and per-file drops. Report the result honestly rather than switching to the simulated benchmark. |
 
 ## 11. Local demo, source, findings, and repository gate
@@ -496,6 +521,7 @@ The source, tests, and findings are already published at the existing GitHub rem
    npm run build
    npm test
    npm run agent:test
+   npm run benchmark:compare:test
    $env:AGENT_TEST_STUN = "off"
    npm run agent:test:webrtc
    ```
@@ -507,12 +533,12 @@ The source, tests, and findings are already published at the existing GitHub rem
 Include:
 
 - Exact tested `git rev-parse HEAD`, repository URL, Windows/hardware/browser/provider/network environment.
-- Automated command output and the expected counts for the exact revision—published refactor **22 engine / 34 agent passed + 7 skipped / 1 WebRTC**, or latency-routing revision **23 engine / 39 agent passed + 8 skipped / 1 WebRTC**—replaced by actual counts if different.
+- Automated command output and actual counts for the exact revision. Historical refactor/latency-routing counts above are not current acceptance counts; the 2026-12-18 Linux checkpoint was **38 engine/diagnostic / 79 agent / 5 comparator**, with WebRTC and physical Windows/provider runs unexecuted. Current C# compilation passed separately with 0 warnings/errors.
 - Dry-run smoke JSON and physical-device observations.
 - Native `protocol: 1` ping, snapshot, zero-hash stale-rejection, allowlist-rejection, and harmless-click JSON plus visible-outcome notes.
 - Live diagnostics exports and manual task-outcome/wrong-click CSV.
 - Real concurrent summary with sample count and failures included.
-- Real sequential raw results **only after that mode is implemented and run**.
+- Real sequential **and** concurrent raw JSON/JSONL from section 8A, plus the comparator artifact and independent outcome labels. The mode is implemented but currently unrun; do not submit injected fixtures as a substitute.
 - A findings document listing passes, failures, limitations, and the exact p50/p95/p99 calculation.
 
 Until every applicable row has evidence, the honest status is **not all conditions passed**.

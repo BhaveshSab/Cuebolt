@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { RealAgentClient, type RealSnapshot } from '../real/RealAgentClient';
+import { diagnosticJsonReplacer, serializeDiagnosticsJsonl } from '../real/diagnosticsExport';
 import { percentile } from '../engine/types';
 import { Icon } from './Icons';
 
@@ -138,7 +139,7 @@ export function RealAgentPanel() {
         screen: { width: window.screen.width, height: window.screen.height },
       },
       snapshot: { ...raw, metrics },
-      retention: 'Last 80 browser events, last 256 frame-transport samples, last 256 frame-encode samples, last 256 action timings, last 128 engine latency samples',
+      retention: 'Last 500 browser events; last 256 frame-transport, frame-encode, action, provider-request, and route records; last 4096 command-timing identities; last 128 engine latency samples. Cumulative counters may cover earlier activity.',
       latencyDefinitions: {
         finalIntentToActionMs: 'Host receipt of final intent to executor acknowledgement; filter ok=true and type=click for successful native clicks',
         latestStimulusToActionMs: 'Newer of frame/intent timestamp to executor acknowledgement',
@@ -147,7 +148,7 @@ export function RealAgentPanel() {
       },
       warning: 'Diagnostics can contain transcripts and UI text. JPEG bytes, ICE/TURN credentials, and pairing/API keys are omitted. Store the file securely. This export alone does not prove sequential-baseline or acceptance compliance.',
     };
-    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([JSON.stringify(payload, diagnosticJsonReplacer, 2)], { type: 'application/json' }));
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = `cuebolt-diagnostics-${payload.exportedAt.replace(/[:.]/g, '-')}.json`;
@@ -155,6 +156,44 @@ export function RealAgentPanel() {
     anchor.click();
     anchor.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const exportJsonl = () => {
+    const raw = client.getSnapshot();
+    const exportedAt = new Date().toISOString();
+    const safeHost = host ? Object.fromEntries(Object.entries(host).filter(([key]) => key !== 'iceServers')) : null;
+    const text = serializeDiagnosticsJsonl({
+      header: {
+        exportedAt,
+        mode: dryRun ? 'dry-run' : 'live',
+        host: safeHost,
+        browser: {
+          userAgent: navigator.userAgent,
+          hardwareConcurrency: navigator.hardwareConcurrency,
+          devicePixelRatio: window.devicePixelRatio,
+          screen: { width: window.screen.width, height: window.screen.height },
+        },
+        retention: '500 browser events plus retained runtime diagnostics; not an unlimited host log',
+        warning: 'May contain transcripts and UI text. JPEG/audio bytes, ICE/TURN credentials, and pairing/API keys are omitted. Store the file securely.',
+      },
+      snapshot: raw as unknown as Record<string, any>,
+      latencyDefinitions: {
+        finalIntentToActionMs: 'Host receipt of final intent to executor acknowledgement; acknowledgement is not task success',
+        latestStimulusToActionMs: 'Newer of frame/intent timestamp to executor acknowledgement',
+        deltaBeforeStreamEndMs: 'Successful provider stream completion minus validated queue handoff; negative means handoff followed EOF',
+        frameTransportMs: 'Corrected browser capture timestamp to host packet receipt; not pure network or end-to-end latency',
+        frameEncodeMs: 'Browser drawImage through async JPEG blob readback and frame-packet construction',
+      },
+    });
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/x-ndjson' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `cuebolt-diagnostics-${exportedAt.replace(/[:.]/g, '-')}.jsonl`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    // Keep the object URL alive long enough for the browser download to flush.
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
 
   const connected = snapshot.status === 'connected' || snapshot.status === 'capturing';
@@ -244,16 +283,16 @@ export function RealAgentPanel() {
         </section>
 
         <section className="panel real-events-panel">
-          <div className="panel-heading"><div><span className="eyebrow">04 / HOST TELEMETRY</span><h2>Real event tail</h2></div><div className="real-event-actions"><span className="tiny-label"><i className="live-dot" />{snapshot.events.length} events</span><button className="button ghost real-export-button" onClick={exportDiagnostics}><Icon name="send" size={12} />Export diagnostics</button></div></div>
+          <div className="panel-heading"><div><span className="eyebrow">04 / HOST TELEMETRY</span><h2>Real event tail</h2></div><div className="real-event-actions"><span className="tiny-label"><i className="live-dot" />{snapshot.events.length} events</span><button className="button ghost real-export-button" onClick={exportDiagnostics}><Icon name="send" size={12} />Export JSON</button><button className="button ghost real-export-button" onClick={exportJsonl}><Icon name="send" size={12} />Export JSONL</button></div></div>
           <div className="real-event-list">
             {snapshot.events.length === 0 && <div className="empty-timeline">Signaling, capture, model, and action events will appear here.</div>}
             {snapshot.events.slice(-12).reverse().map((event) => <div className="real-event" key={event.id}><span>{new Date(event.at).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span><code className={event.tone}>{event.kind}</code><p>{event.message}</p></div>)}
           </div>
-          <p className="real-export-note">Export omits JPEG bytes and keys, but may contain transcripts/UI text. Raw action timings are included.</p>
+          <p className="real-export-note">JSON and JSONL retain the last 500 events plus bounded metrics. Binary media and credentials are omitted; transcripts/UI text remain. JSONL includes capture/audio counters, usage, routes, engine state, and timing ledgers.</p>
         </section>
       </div>
 
-      <div className="real-validation-note"><Icon name="warning" size={18} /><div><strong>Validation boundary</strong><p>Diagnostics are evidence, not automatic acceptance. Verify the target title, repeat representative trials, and calculate p50/p95/p99 from raw action timings and task outcomes. A same-model real sequential baseline still requires its dedicated harness.</p></div></div>
+      <div className="real-validation-note"><Icon name="warning" size={18} /><div><strong>Validation boundary</strong><p>Diagnostics are evidence, not automatic acceptance. Explicit native acknowledgement is not task success; verify the target title and visible outcome. Export before bounded records rotate. For same-model sequential/concurrent evidence, run the opt-in Windows CLI in README.md and retain raw JSON/JSONL plus independent outcome labels; this panel does not claim a paired result.</p></div></div>
     </div>
   );
 }

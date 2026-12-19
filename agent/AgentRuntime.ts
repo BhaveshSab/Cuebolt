@@ -7,7 +7,8 @@ import { validateLiveConfig } from './config';
 import { DeepgramStt } from './DeepgramStt';
 import { DryRunModel } from './DryRunModel';
 import { DryRunExecutor, WindowsNativeExecutor, type NativeSnapshot, type NativeSnapshotProvider } from './Executors';
-import { GeminiModelAdapter, type GeminiRequestTiming, type GeminiUsage } from './GeminiModelAdapter';
+import { accumulateGeminiUsage, GeminiModelAdapter, type GeminiRequestTiming, type GeminiUsage } from './GeminiModelAdapter';
+import { commandTimingKey, markCommandExecutorAck, mergeCommandTiming, mergeRequestTiming, type CommandTiming, type CommandTimingPhase } from '../src/engine/telemetry';
 import { LocalCommandRouter, type LocalRouteDiagnostic } from './LocalCommandRouter';
 
 export interface ActionTiming {
@@ -26,6 +27,24 @@ export interface ActionTiming {
   requestId?: string;
   origin?: 'local' | 'model';
   detail: string;
+  streamId?: string;
+  commandIndex?: number;
+  parsedAt?: number;
+  queuedAt?: number;
+  dispatchedAt?: number;
+  executorStartedAt?: number;
+  executorAckAt?: number;
+  streamCompletedAt?: number;
+  deltaBeforeStreamEndMs?: number;
+  executorDurationMs?: number;
+  queueDurationMs?: number;
+  approvalMs?: number;
+  nativeSnapshotMs?: number;
+  nativeValidationMs?: number;
+  nativeSendInputMs?: number;
+  nativeTotalMs?: number;
+  invalidatedAt?: number;
+  invalidationReason?: string;
 }
 
 type AudioDropReason =
@@ -58,6 +77,8 @@ interface RuntimeMetrics {
   actionTimings: ActionTiming[];
   usage: GeminiUsage;
   providerRequests: GeminiRequestTiming[];
+  /** Trusted per-command timing records, keyed by request/stream + ordinal. */
+  commandTimings: CommandTiming[];
   routes: LocalRouteDiagnostic[];
   mode: 'dry-run' | 'live';
   nativeState?: string;
@@ -83,6 +104,9 @@ export class AgentRuntime {
   private lifecycle: Promise<void> = Promise.resolve();
   private approvals = new Map<string, { resolve: (approved: boolean) => void; timer: ReturnType<typeof setTimeout> }>();
   private metrics: RuntimeMetrics;
+  private readonly commandTimingLedger = new Map<string, CommandTiming>();
+  /** Exact object identity avoids conflating repeated IDs such as `gemini-1`. */
+  private readonly actionTimingCommands = new WeakMap<ActionTiming, Command>();
   private sendControl: (message: HostControlMessage) => void = () => undefined;
   private readonly config: AgentConfig;
 
@@ -123,6 +147,7 @@ export class AgentRuntime {
     }
 
     this.metrics = this.freshMetrics();
+    this.commandTimingLedger.clear();
     this.nativeSnapshot = null;
     this.nativeSnapshotBusy = false;
     this.finalUtteranceSequence = 0;
@@ -156,9 +181,9 @@ export class AgentRuntime {
         vertexLocation: this.config.gemini.vertexLocation,
         logPrompts: this.config.gemini.logPrompts,
         allowedTargets: this.config.allowedTargets,
-        onUsage: (usage) => {
-          if (generation === this.lifecycleGeneration) this.metrics.usage = usage;
-        },
+        multiStep: this.config.gemini.multiStep === true,
+        retryBackoffMs: this.config.gemini.retryBackoffMs,
+        onUsage: (usage) => this.recordUsage(generation, usage),
         onTiming: (timing) => this.recordProviderTiming(generation, timing),
       });
       this.model = model;
@@ -186,6 +211,7 @@ export class AgentRuntime {
           }
           this.assertCommandCurrent(command);
         },
+        { fullUiaTree: this.config.gemini.fullUiaTree === true },
       );
       this.stt = new DeepgramStt({
         apiKey: this.config.deepgram.apiKey,
@@ -233,7 +259,11 @@ export class AgentRuntime {
       localRouter,
       executor: this.executor,
       now: () => Date.now(),
-      minInferenceIntervalMs: 500,
+      minInferenceIntervalMs: this.config.gemini.minInferenceIntervalMs ?? 500,
+      streamedMultiStep: this.config.gemini.multiStep === true,
+      onCommandTiming: (command, phase) => {
+        if (generation === this.lifecycleGeneration) this.recordCommandTiming(command, phase);
+      },
       // Live UI-only changes after an acknowledged click must not open another
       // provider stream for the same finalized intent revision.
       allowPostActionUiInference: false,
@@ -254,7 +284,10 @@ export class AgentRuntime {
       });
     }
     if (!this.config.dryRun) {
-      this.nativePoll = setInterval(() => void this.refreshNativeSnapshot(generation), 500);
+      this.nativePoll = setInterval(
+        () => void this.refreshNativeSnapshot(generation),
+        this.config.gemini.nativePollIntervalMs ?? 500,
+      );
       void this.refreshNativeSnapshot(generation);
     }
     this.sendControl({
@@ -365,6 +398,7 @@ export class AgentRuntime {
   }
 
   getMetrics(): RuntimeMetrics {
+    const commandTimings = [...this.commandTimingLedger.values()].map((timing) => ({ ...timing }));
     const engine = this.engine?.getSnapshot();
     const metricsEngine = engine
       ? { ...engine, frame: engine.frame ? { ...engine.frame } : null }
@@ -379,9 +413,16 @@ export class AgentRuntime {
       audioPacketsDroppedByReason: { ...this.metrics.audioPacketsDroppedByReason },
       frameTransportMs: [...this.metrics.frameTransportMs],
       actionTimings: this.metrics.actionTimings.map((timing) => ({ ...timing })),
+      usage: { ...this.metrics.usage },
+      commandTimings,
       providerRequests: this.metrics.providerRequests.map((request) => ({
         ...request,
         usage: request.usage ? { ...request.usage } : undefined,
+        attempts: request.attempts?.map((attempt) => ({
+          ...attempt,
+          usage: attempt.usage ? { ...attempt.usage } : undefined,
+        })),
+        commandTimings: commandTimings.filter((timing) => timing.requestId === request.requestId),
       })),
       routes: this.metrics.routes.map((route) => ({ ...route })),
       nativeState: this.nativeState,
@@ -432,7 +473,7 @@ export class AgentRuntime {
       ? 'Waiting for a stable native UI snapshot; spatial input is disabled'
       : this.nativeSnapshot?.truncated
         ? 'Native UI snapshot is incomplete; input is disabled'
-        : commandStaleReason(command, snapshot?.frame ?? null, snapshot?.intent ?? null);
+        : this.engine?.commandFenceReason?.(command) ?? commandStaleReason(command, snapshot?.frame ?? null, snapshot?.intent ?? null);
     if (reason || (this.nativeSnapshot && this.nativeSnapshot.semanticHash !== command.semanticHash)) {
       const error = new Error(reason ?? 'Native UI snapshot changed after approval');
       error.name = 'StaleCommandError';
@@ -497,13 +538,88 @@ export class AgentRuntime {
     });
   }
 
+  private recordUsage(generation: number, usage: GeminiUsage): void {
+    if (generation !== this.lifecycleGeneration) return;
+    accumulateGeminiUsage(this.metrics.usage, usage);
+  }
+
+  private rememberCommandTiming(timing: CommandTiming): void {
+    const key = commandTimingKey(timing);
+    const previous = this.commandTimingLedger.get(key);
+    // Provider callbacks are snapshots and can arrive before/after engine
+    // callbacks. Preserve observed event fields and recompute derived values.
+    const merged = mergeCommandTiming(previous, timing);
+    this.commandTimingLedger.delete(key);
+    this.commandTimingLedger.set(key, merged);
+    this.syncActionTiming(merged);
+    // Live control messages remain bounded. Benchmark exports use their own
+    // complete JSONL writer and are not truncated by this interactive ledger.
+    while (this.commandTimingLedger.size > 4096) {
+      const oldest = this.commandTimingLedger.keys().next().value;
+      if (oldest === undefined) break;
+      this.commandTimingLedger.delete(oldest);
+    }
+  }
+
+  private syncActionTiming(next: CommandTiming): void {
+    const fields = [
+      'requestId', 'streamId', 'commandIndex', 'parsedAt', 'queuedAt', 'dispatchedAt',
+      'executorStartedAt', 'executorAckAt', 'streamCompletedAt', 'deltaBeforeStreamEndMs',
+      'executorDurationMs', 'queueDurationMs', 'approvalMs', 'nativeSnapshotMs',
+      'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs', 'invalidatedAt',
+      'invalidationReason',
+    ] as const;
+    for (const action of this.metrics.actionTimings) {
+      const command = this.actionTimingCommands.get(action);
+      if (!command?.timing || commandTimingKey(command.timing) !== commandTimingKey(next)) continue;
+      const previous: CommandTiming = {
+        streamId: action.streamId ?? command.timing.streamId,
+        requestId: action.requestId ?? command.requestId,
+        commandIndex: action.commandIndex ?? command.timing.commandIndex,
+        multiStep: command.timing.multiStep,
+        parsedAt: action.parsedAt ?? command.completedAt,
+        queuedAt: action.queuedAt,
+        dispatchedAt: action.dispatchedAt,
+        executorStartedAt: action.executorStartedAt,
+        executorAckAt: action.executorAckAt,
+        streamCompletedAt: action.streamCompletedAt,
+        deltaBeforeStreamEndMs: action.deltaBeforeStreamEndMs,
+        executorDurationMs: action.executorDurationMs,
+        queueDurationMs: action.queueDurationMs,
+        approvalMs: action.approvalMs,
+        nativeSnapshotMs: action.nativeSnapshotMs,
+        nativeValidationMs: action.nativeValidationMs,
+        nativeSendInputMs: action.nativeSendInputMs,
+        nativeTotalMs: action.nativeTotalMs,
+        invalidatedAt: action.invalidatedAt,
+        invalidationReason: action.invalidationReason,
+      };
+      const merged = mergeCommandTiming(previous, next);
+      for (const field of fields) {
+        (action as unknown as Record<string, unknown>)[field] = merged[field];
+      }
+    }
+  }
+
+  private recordCommandTiming(command: Command, _phase: CommandTimingPhase): void {
+    if (command.timing) this.rememberCommandTiming({ ...command.timing });
+  }
+
   private recordProviderTiming(generation: number, timing: GeminiRequestTiming): void {
     if (generation !== this.lifecycleGeneration) return;
+    for (const commandTiming of timing.commandTimings ?? []) this.rememberCommandTiming(commandTiming);
+    const index = this.metrics.providerRequests.findIndex((request) => request.requestId === timing.requestId);
+    const previous = index >= 0 ? this.metrics.providerRequests[index] : undefined;
+    const merged = mergeRequestTiming(previous, timing);
     const copy: GeminiRequestTiming = {
-      ...timing,
-      usage: timing.usage ? { ...timing.usage } : undefined,
+      ...merged,
+      usage: merged.usage ? { ...merged.usage } : undefined,
+      attempts: merged.attempts?.map((attempt) => ({
+        ...attempt,
+        usage: attempt.usage ? { ...attempt.usage } : undefined,
+      })),
+      commandTimings: timing.commandTimings?.map((commandTiming) => ({ ...commandTiming })),
     };
-    const index = this.metrics.providerRequests.findIndex((request) => request.requestId === copy.requestId);
     if (index >= 0) this.metrics.providerRequests[index] = copy;
     else this.metrics.providerRequests.push(copy);
     if (this.metrics.providerRequests.length > 256) this.metrics.providerRequests.shift();
@@ -512,6 +628,11 @@ export class AgentRuntime {
 
   private recordAction(command: Command, ok: boolean, detail: string): void {
     const actionAt = Date.now();
+        // The executor's onAction callback is the acknowledgement boundary; the
+    // engine deliberately does not infer acknowledgement from executor return.
+    if (ok) markCommandExecutorAck(command, actionAt);
+    this.recordCommandTiming(command, ok ? 'executorAck' : 'dropped');
+    const commandTiming = command.timing;
     const finalIntentToActionMs = actionAt - command.intentAt;
     const timing: ActionTiming = {
       commandId: command.id,
@@ -529,7 +650,26 @@ export class AgentRuntime {
       requestId: command.requestId,
       origin: command.origin,
       detail: detail.slice(0, 500),
+      streamId: commandTiming?.streamId,
+      commandIndex: commandTiming?.commandIndex,
+      parsedAt: commandTiming?.parsedAt,
+      queuedAt: commandTiming?.queuedAt,
+      dispatchedAt: commandTiming?.dispatchedAt,
+      executorStartedAt: commandTiming?.executorStartedAt,
+      executorAckAt: commandTiming?.executorAckAt,
+      streamCompletedAt: commandTiming?.streamCompletedAt,
+      deltaBeforeStreamEndMs: commandTiming?.deltaBeforeStreamEndMs,
+      executorDurationMs: commandTiming?.executorDurationMs,
+      queueDurationMs: commandTiming?.queueDurationMs,
+      approvalMs: commandTiming?.approvalMs,
+      nativeSnapshotMs: commandTiming?.nativeSnapshotMs,
+      nativeValidationMs: commandTiming?.nativeValidationMs,
+      nativeSendInputMs: commandTiming?.nativeSendInputMs,
+      nativeTotalMs: commandTiming?.nativeTotalMs,
+      invalidatedAt: commandTiming?.invalidatedAt,
+      invalidationReason: commandTiming?.invalidationReason,
     };
+    this.actionTimingCommands.set(timing, command);
     this.metrics.actionTimings.push(timing);
     if (this.metrics.actionTimings.length > 256) this.metrics.actionTimings.shift();
     this.sendControl({ type: 'action', commandId: command.id, ok, detail, latencyMs: finalIntentToActionMs });
@@ -554,6 +694,7 @@ export class AgentRuntime {
       actionTimings: [],
       usage: {},
       providerRequests: [],
+      commandTimings: [],
       routes: [],
       mode: this.config.dryRun ? 'dry-run' : 'live',
     };

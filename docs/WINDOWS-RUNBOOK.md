@@ -150,7 +150,9 @@ $env:SMOKE_RESULT_PATH = "C:\skydive\benchmarks\windows-smoke-capture.json"
 npm run smoke:real -- --capture
 ```
 
-Run them **serially**. Expected in each JSON result:
+Run them **serially**. Before starting either smoke, select **Disconnect & stop capture** in every manual Real agent tab and close those tabs. The host permits only one console; a manual browser plus the smoke’s Chromium peer causes `Another console is already connected`. If a previous attempt may still be registered, press `Ctrl+C` in the host terminal and restart `npm run agent:host` before retrying. Do not keep a manual Real agent connection open while the smoke runs.
+
+Expected in each JSON result:
 
 - `ok: true`, `mode: dry-run`, `errors: []`.
 - `diagnosticsActionTimings: 1`, `diagnosticsIceOmitted: true`, and `diagnosticsSensitiveKeysOmitted: true`.
@@ -387,6 +389,7 @@ The second segment can include action-queue wait, approval, native snapshot/fenc
 | Native incomplete | Use a simpler foreground test window. Do not bypass the input disable fence. |
 | Wrong target | Wait at least one 500 ms poll; verify foreground window and the console’s **Target** title before speaking. |
 | Pairing rejected/busy | Use the exact current code, restart after `.env` changes, and disconnect the other console. |
+| Smoke connection wait times out | Disconnect/close every manual Real agent tab and restart the host to clear a previous peer. Verify the pairing code and both health endpoints. The updated smoke prints the red error banner and event tail instead of hiding them. If the banner says WebRTC/control-channel timeout, test ICE/STUN next. |
 | WebRTC timeout | Same PC: use empty ICE servers and `AGENT_TEST_STUN=off`. Remote: HTTPS plus correct STUN/TURN/firewall configuration is required. |
 | Gemini error | Verify key, billing, model name/availability, region, and whether the model supports the configured thinking budget. |
 | Deepgram error/no transcript | Verify key/model, outbound WSS/443 and proxy settings, microphone permission, and that **Host audio rx** increases. Dry-run intentionally does not transcribe. |

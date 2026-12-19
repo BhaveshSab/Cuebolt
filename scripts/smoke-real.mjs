@@ -36,6 +36,14 @@ const errors = [];
 page.on('pageerror', (error) => errors.push(`pageerror: ${error.message}`));
 page.on('console', (message) => { if (message.type() === 'error') errors.push(`console: ${message.text()}`); });
 
+const connectionDiagnostics = async () => {
+  const status = (await page.locator('.real-status-pill').textContent().catch(() => ''))?.trim() ?? '';
+  const detail = (await page.locator('.real-detail').textContent().catch(() => ''))?.trim() ?? '';
+  const banner = (await page.locator('.error-banner').allTextContents()).join(' | ').trim();
+  const events = (await page.locator('.real-event-list').textContent().catch(() => ''))?.trim() ?? '';
+  return [`status: ${status || '(missing)'}`, `detail: ${detail || '(none)'}`, `error banner: ${banner || '(none)'}`, `events: ${events || '(none)'}`, `browser errors: ${errors.join(' | ') || '(none)'}`].join('\n');
+};
+
 try {
   await page.goto(baseURL, { waitUntil: 'networkidle' });
   await page.getByRole('button', { name: /Real agent/ }).click();
@@ -47,14 +55,20 @@ try {
     await page.locator('input[type="password"]').fill(process.env.SMOKE_PAIRING_CODE);
   }
   await page.getByRole('button', { name: capture ? 'Share screen + mic' : 'Connect dry-run' }).click();
-  await page.waitForFunction((expectCapture) => {
-    const status = document.querySelector('.real-status-pill')?.textContent?.toLowerCase() ?? '';
-    return status.includes(expectCapture ? 'capturing' : 'connected') || status.includes('error');
-  }, capture, { timeout: 35_000 });
+  try {
+    await page.waitForFunction((expectCapture) => {
+      const status = document.querySelector('.real-status-pill')?.textContent?.toLowerCase() ?? '';
+      const errorBanner = document.querySelector('.error-banner')?.textContent?.trim() ?? '';
+      return status.includes(expectCapture ? 'capturing' : 'connected') || status.includes('error') || errorBanner.length > 0;
+    }, capture, { timeout: 35_000 });
+  } catch (error) {
+    throw new Error(`Browser connection did not complete within 35 seconds.\n${await connectionDiagnostics()}\nOriginal error: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   const status = (await page.locator('.real-status-pill').textContent())?.trim();
-  if (status?.toLowerCase().includes('error')) {
-    throw new Error(`Browser connection failed: ${await page.locator('.real-detail').textContent()}\n${await page.locator('.real-event-list').textContent()}`);
+  const errorBanner = (await page.locator('.error-banner').allTextContents()).join(' | ').trim();
+  if (status?.toLowerCase().includes('error') || errorBanner) {
+    throw new Error(`Browser connection failed.\n${await connectionDiagnostics()}`);
   }
 
   if (capture) {

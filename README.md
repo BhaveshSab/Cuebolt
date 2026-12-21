@@ -4,7 +4,7 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 > **Current boundary:** the virtual/router orchestration, deterministic adapters, HTTP/2 transport tests, and browser↔Node dry-run transport are executable and tested. The current Windows helper source compiles with the cached .NET 8 SDK (**0 warnings/errors**), but has not run on a physical Windows desktop. Live provider acceptance, physical devices, native input, task quality, and a real paired sequential/concurrent run remain unvalidated. The saved real-evidence summary has p95 **1,723 ms**, so the real p95 < 1,000 ms gate is **failing**, not merely unmeasured. Simulated benchmarks and fake-native fixtures are not real-world evidence.
 >
-> **2026-12-18 follow-up validation checkpoint:** TypeScript and the production build passed (43 modules), with **49/49 engine/real**, **93/93 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests; native Release compilation passed with **0 warnings/errors**. These are Linux correctness results only. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. Record the actual HEAD and `git status --short` before citing this checkpoint.
+> **2026-12-18 follow-up validation checkpoint — validated code revision `9992c8880f0eafeed1ec353557f66be0a053835e`:** TypeScript and the production build passed (43 modules), with **49/49 engine/real**, **93/93 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests; native Release compilation passed with **0 warnings/errors**. The code revision is published on `origin/main`; these are still Linux correctness results only, not Windows acceptance. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. A later documentation-only commit may advance HEAD without changing this code evidence, so record the actual `git rev-parse HEAD` and `git status --short` before citing any checkout.
 >
 > The follow-up makes acknowledged-click successor revalidation explicit: compact IDs are re-resolved by original UIA identity after a trusted fresh capture, while external frame/intent input queued before or arriving during capture, foreground/metadata/allowlist mismatch, invalid command, or missing acknowledgement fails the old stream closed. Periodic and post-action helper captures are serialized, and execution settlement runs on every dequeued-command exit. Injected tests prove these state transitions, not physical Windows behavior or a performance improvement.
 >
@@ -151,7 +151,7 @@ The opt-in CLI uses the real Gemini adapter and Windows native driver—never th
 
 Prerequisites:
 
-- Build the current helper on Windows with the .NET 8 SDK and record `git rev-parse HEAD` plus `git status --short`.
+- Build the current helper on Windows with the .NET 8 SDK and record `git rev-parse HEAD` plus `git status --short`. The follow-up code was validated at `9992c8880f0eafeed1ec353557f66be0a053835e`; a later documentation-only HEAD does not replace the required Windows rerun.
 - Set `AGENT_DRY_RUN=false` explicitly, a pairing code of at least 16 characters, live provider credentials, `GEMINI_MODEL=gemini-3.5-flash-lite`, `WINDOWS_AGENT_PATH`, and the exact original UIA identities in `AGENT_ALLOWED_TARGETS`.
 - `--full-uia` requires exactly **34 unique allowlisted eligible targets**, a complete non-truncated snapshot, foreground title `Calculator`, and 34 prompted/eligible targets. The fake 34-element fixture does not satisfy this gate.
 - Automated input requires both `AGENT_REQUIRE_APPROVAL=false` and `--allow-unattended-input`. Keep approval enabled unless you explicitly accept the risk on a dedicated test desktop.
@@ -176,7 +176,7 @@ The comparator replaces only the block between these markers. Keep exactly one o
 <!-- REAL-BENCHMARK-COMPARISON:START -->
 ### Real paired Calculator benchmark
 
-**No real paired Windows/provider result has been recorded for this working tree.** Do not replace this notice with simulated or fake-fixture data. Run the Windows CLI above and retain raw JSON/JSONL plus independent task-outcome labels.
+**No real paired Windows/provider result is recorded in this repository for the follow-up.** Do not replace this notice with simulated or fake-fixture data. Run the Windows CLI above against the exact checkout, record its HEAD/status, and retain raw JSON/JSONL plus independent task-outcome labels.
 <!-- REAL-BENCHMARK-COMPARISON:END -->
 
 ## Simulated benchmark result (not real acceptance)

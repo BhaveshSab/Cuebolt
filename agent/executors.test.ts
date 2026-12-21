@@ -83,6 +83,49 @@ test('dry-run execution enforces the same click-only schema and unique-target bo
   assert.equal(actions.length, 1, 'rejected drafts never produce a successful action receipt');
 });
 
+test('native executor never clamps an invalid monotonic round trip to zero', { skip }, async (t) => {
+  for (const returnedAt of [90, Number.NaN, Number.POSITIVE_INFINITY]) {
+    logFixture(t);
+    // Approval start/end, native start, then native return.
+    const clocks = [0, 0, 100, returnedAt];
+    const executor = new WindowsNativeExecutor(
+      fakePath, ['deploy-button'], false, async () => true, () => undefined, () => undefined,
+      { monotonicNow: () => clocks.shift() ?? returnedAt },
+    );
+    const currentCommand = command();
+    currentCommand.timing = { streamId: 'clock-test', commandIndex: 0, multiStep: false, parsedAt: Date.now() };
+    try {
+      await executor.execute(currentCommand, frame());
+      assert.equal(currentCommand.timing.nativeRoundTripMs, undefined,
+        `invalid monotonic delta ${returnedAt} must remain unknown`);
+    } finally {
+      executor.close();
+    }
+  }
+});
+
+test('native helper timing evidence rejects null strings and negative durations', { skip }, async (t) => {
+  for (const invalid of ['null', 'string', 'negative']) {
+    logFixture(t);
+    process.env.FAKE_NATIVE_INVALID_TIMING = invalid;
+    t.after(() => { delete process.env.FAKE_NATIVE_INVALID_TIMING; });
+    const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+    const currentCommand = command();
+    currentCommand.timing = { streamId: 'timing-test', commandIndex: 0, multiStep: false, parsedAt: Date.now() };
+    try {
+      await executor.execute(currentCommand, frame());
+      assert.equal(currentCommand.timing.nativeSnapshotMs, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeValidationMs, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeSendInputMs, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeTotalMs, undefined, invalid);
+      assert.equal(currentCommand.timing.ackSentAt, undefined, `${invalid}: invalid current ackSentAt must not use legacy fallback`);
+    } finally {
+      executor.close();
+      delete process.env.FAKE_NATIVE_INVALID_TIMING;
+    }
+  }
+});
+
 test('native executor passes its allowlist and hash, and re-fences after approval', { skip }, async (t) => {
   const log = logFixture(t);
   let fences = 0;
@@ -166,6 +209,23 @@ test('native stale responses retain StaleCommandError semantics', { skip }, asyn
   }
 });
 
+test('native snapshot rejects malformed bounds instead of coercing them', { skip }, async (t) => {
+  logFixture(t);
+  process.env.FAKE_NATIVE_INVALID_RECT = '1';
+  t.after(() => { delete process.env.FAKE_NATIVE_INVALID_RECT; });
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+  try {
+    const snapshot = await executor.snapshot();
+    assert.equal(snapshot.scene.elements.length, 0);
+    const currentFrame = { ...frame(), scene: snapshot.scene, semanticHash: snapshot.semanticHash };
+    assert.equal(executor.validate(command(), currentFrame), false);
+    await assert.rejects(executor.execute(command(), currentFrame), /Only allowlisted/);
+  } finally {
+    executor.close();
+    delete process.env.FAKE_NATIVE_INVALID_RECT;
+  }
+});
+
 test('native snapshot maps compact ids to exact original UIA identities and rejects coordinate clicks', { skip }, async (t) => {
   const log = logFixture(t);
   process.env.FAKE_NATIVE_COMPACT_ID = '12';
@@ -243,6 +303,11 @@ test('native full-UIA capture and click phase timings remain explicit and valida
     assert.equal(currentCommand.timing?.nativeValidationMs, 0.5);
     assert.equal(currentCommand.timing?.nativeSendInputMs, 0.25);
     assert.equal(currentCommand.timing?.nativeTotalMs, 2);
+    assert.ok(Number.isFinite(currentCommand.timing?.executorReceivedAt));
+    assert.ok(Number.isFinite(currentCommand.timing?.nativeCallStartAt));
+    assert.ok(Number.isFinite(currentCommand.timing?.nativeCallReturnAt));
+    assert.ok(Number.isFinite(currentCommand.timing?.ackSentAt));
+    assert.ok((currentCommand.timing?.nativeRoundTripMs ?? -1) >= 0);
     const click = requests(log).find((entry) => entry.type === 'click');
     assert.equal(click.fullUia, true);
     assert.equal(requests(log)[0].fullUia, true);

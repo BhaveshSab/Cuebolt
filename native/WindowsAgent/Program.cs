@@ -77,6 +77,10 @@ internal static class Program
                         string expectedHash = RequiredString(root, "expectedHash");
                         string? compactId = OptionalString(root, "compactId");
                         Add(response, bridge.Click(targetId, expectedHash, compactId, OptionalBoolean(root, "fullUia") ?? false));
+                        // Helper diagnostic immediately before WriteAsync. This is
+                        // not flush completion or host receipt; the host records
+                        // nativeCallReturnAt and executorAckAt at those later boundaries.
+                        response["ackSentAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                         break;
                     default:
                         response["ok"] = false;

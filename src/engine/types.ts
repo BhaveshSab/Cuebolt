@@ -67,6 +67,8 @@ export interface FrameMedia {
 export interface ScreenFrame {
   frameId: number;
   capturedAt: number;
+  /** Trusted native foreground identity; used for post-action revalidation. */
+  foregroundHwnd?: string;
   /** Changes only when the semantic UI changes, not when a cursor moves. */
   uiVersion: number;
   /** A cheap change-detection key supplied by the capture adapter. */
@@ -131,6 +133,10 @@ export interface Command extends CommandDraft {
   frameId: number;
   uiVersion: number;
   semanticHash: string;
+  /** Host-derived stable identity/metadata; never parsed from model output. */
+  targetUiaId?: string;
+  targetFingerprint?: string;
+  foregroundHwnd?: string;
   intentRevision: number;
   intentAt: number;
   frameAt: number;
@@ -237,8 +243,15 @@ export interface EngineOptions {
   allowPostActionUiInference?: boolean;
   /** Enable NDJSON multi-step invalidation across queued commands; default false. */
   streamedMultiStep?: boolean;
+  /**
+   * Trusted post-acknowledgement UIA capture used only to revalidate successors
+   * of an enabled multi-step stream. The returned frame is not a new intent.
+   */
+  captureAfterAction?: (command: Command) => Promise<ScreenFrame | null>;
   /** Trusted diagnostics only; never supplied by model JSON. */
   onCommandTiming?: (command: Command, phase: CommandTimingPhase) => void;
+  /** Runs after execution and any post-action revalidation/drop handling, on every exit path. */
+  onExecutionSettled?: (command: Command) => void;
   onEvent?: (event: EngineEvent) => void;
 }
 

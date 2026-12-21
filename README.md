@@ -4,7 +4,9 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 > **Current boundary:** the virtual/router orchestration, deterministic adapters, HTTP/2 transport tests, and browser↔Node dry-run transport are executable and tested. The current Windows helper source compiles with the cached .NET 8 SDK (**0 warnings/errors**), but has not run on a physical Windows desktop. Live provider acceptance, physical devices, native input, task quality, and a real paired sequential/concurrent run remain unvalidated. The saved real-evidence summary has p95 **1,723 ms**, so the real p95 < 1,000 ms gate is **failing**, not merely unmeasured. Simulated benchmarks and fake-native fixtures are not real-world evidence.
 >
-> **2026-12-18 working-tree checkpoint:** TypeScript and the production build passed (42 modules), with **38/38 engine/diagnostic**, **79/79 agent**, and **5/5 synthetic comparator** tests. These are Linux correctness results only. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. Record the actual HEAD and `git status --short` before citing this checkpoint.
+> **2026-12-18 follow-up validation checkpoint:** TypeScript and the production build passed (43 modules), with **49/49 engine/real**, **93/93 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests; native Release compilation passed with **0 warnings/errors**. These are Linux correctness results only. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. Record the actual HEAD and `git status --short` before citing this checkpoint.
+>
+> The follow-up makes acknowledged-click successor revalidation explicit: compact IDs are re-resolved by original UIA identity after a trusted fresh capture, while external frame/intent input queued before or arriving during capture, foreground/metadata/allowlist mismatch, invalid command, or missing acknowledgement fails the old stream closed. Periodic and post-action helper captures are serialized, and execution settlement runs on every dequeued-command exit. Injected tests prove these state transitions, not physical Windows behavior or a performance improvement.
 >
 > See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
@@ -12,10 +14,10 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 | Path | State | Evidence |
 | --- | --- | --- |
-| Four-loop engine, local routing, perception, and diagnostic export | Working in virtual/mocked tests | **38/38** tests, including whole-stream invalidation, post-`done` consumption, first-observed timing merges, and recursive credential/binary omission |
-| Sequential vs concurrent harness | Real driver implemented; injected fixtures only | Deterministic sequential/concurrent and evidence-gate tests pass; **no real paired Windows/provider artifact exists**. The older simulated result remains in `benchmarks/latest.json` |
-| Protocol/provider/executor adapters | Implemented; deterministic tests pass | **79/79** agent tests, including explicit native acknowledgement, media hashes, late timing snapshots, failed-run gates, HTTP/2 races, and runtime snapshot/session races |
-| Node↔Node WebRTC | Earlier checkpoint only; not rerun for this working tree | Default STUN previously passed **1/1** offer/answer plus JPEG, PCM, and control channels; `AGENT_TEST_STUN=off` timed out |
+| Four-loop engine, local routing, perception, and diagnostic export | Working in virtual/mocked tests | **49/49** tests, including acknowledged-click rebasing, external capture-race invalidation, atomic successor drops, timing merges, and recursive credential/binary omission |
+| Sequential vs concurrent harness | Real driver implemented; injected fixtures only | Deterministic sequential/concurrent, capture-serialization, metadata/foreground/allowlist/atomic-remainder, and evidence-gate tests pass; **no real paired Windows/provider artifact exists**. The older simulated result remains in `benchmarks/latest.json` |
+| Protocol/provider/executor adapters | Implemented; deterministic tests pass | **93/93** agent tests, including explicit native acknowledgement, media hashes, late timing snapshots, failed-run gates, HTTP/2 races, and runtime snapshot/session races |
+| Node↔Node WebRTC | Current sandbox checkpoint; not physical-network acceptance | Default STUN passed **1/1** offer/answer plus JPEG, PCM, and control channels; the earlier `AGENT_TEST_STUN=off` timeout is not claimed fixed |
 | Chromium→Vite proxy→Node host | Working in dry-run at the earlier smoke checkpoint | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
 | Chromium screen/microphone capture | Transport tested with Chromium fake devices | JPEG and 16 kHz PCM observed; drop counters exercised; no browser errors |
 | Windows UI Automation / `SendInput` helper | Current source builds; **unrun on physical Windows** | Cached .NET 8 Release build passed with **0 warnings/errors**; no physical-input claim |
@@ -105,12 +107,13 @@ The native helper intentionally targets only the **foreground** window. On one P
 ## Tests and builds
 
 ```bash
-npm run build                 # TypeScript + Vite production bundle (42 modules at this checkpoint)
-npm test                      # 38 engine/diagnostic-export tests
-npm run agent:test            # 79 deterministic adapter/config/transport/runtime/benchmark tests
+npm run build                 # TypeScript + Vite production bundle (43 modules at this checkpoint)
+npm test                      # 49 engine/real tests
+npm run agent:test            # 93 deterministic adapter/config/transport/runtime/benchmark tests
 npm run benchmark:compare:test # 5 synthetic comparator/README-marker tests
-npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test (not rerun here)
-npm run test:all              # engine + agent + WebRTC; comparator tests remain separate
+npm run diagnostics:summary:test # 2 native-phase/invalid-evidence summary tests
+npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test
+npm run test:all              # engine + agent + summarizer + WebRTC; comparator remains separate
 
 # With a .NET 8 SDK (separate from the Node build):
 dotnet build native/WindowsAgent/Cuebolt.WindowsAgent.csproj -c Release
@@ -138,6 +141,8 @@ npm run diagnostics:summary -- ./benchmarks/diagnostics --out ./benchmarks/real-
 
 The summarizer always excludes dry-run/unknown-mode files, deduplicates repeated action exports, and calculates nearest-rank p50/p95/p99 for successful click acknowledgements. `finalIntentToActionMs` means **host receipt of final intent → explicit executor acknowledgement**, not speech start, a bare executor return, or verified task completion. Frame-transport samples are reported per file because cumulative exports cannot be pooled safely. Input acknowledgement is not task success, and this command does not provide the same-model real sequential baseline.
 
+`nativePhaseAttribution` reports phase-specific sample counts and percentiles for queue/approval/host work, helper snapshot/validation/`SendInput`/total, monotonic host round trip, and response-to-callback time. `nativeRoundTripResidualMs` is host round trip minus helper total—an approximate IPC/serialization/write/scheduling residual, **not pure network time**. Wall-clock timestamps never substitute for a missing monotonic round trip; missing, negative, or non-finite intervals remain unknown rather than being clamped to zero. Invalid exported latency values are excluded and counted in `invalidTimingCount`; null, strings, and booleans are not numeric evidence. Current-helper `ackSentAt` is immediately before `WriteAsync`; legacy `acknowledgedAt` may mean post-`SendInput`. Neither proves flush or host receipt. No fresh phased Windows measurement exists yet, so these fields do not establish the cause of the historical latency or justify removing safety fences.
+
 The existing ignored `.cache/latency-check-summary.json` is earlier live-mode evidence, not a new run of this refactor: four acknowledged clicks `[799, 928, 1370, 1723]` produce p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`; per-file frame transport p95 is **22.5 ms**. Application outcomes and wrong-click labels are unverified, so this is both a failing latency gate and an insufficient quality sample.
 
 ## Real paired Calculator benchmark (Windows only; currently unrun)
@@ -151,17 +156,20 @@ Prerequisites:
 - `--full-uia` requires exactly **34 unique allowlisted eligible targets**, a complete non-truncated snapshot, foreground title `Calculator`, and 34 prompted/eligible targets. The fake 34-element fixture does not satisfy this gate.
 - Automated input requires both `AGENT_REQUIRE_APPROVAL=false` and `--allow-unattended-input`. Keep approval enabled unless you explicitly accept the risk on a dedicated test desktop.
 
-Run both modes with identical iteration, media, capture, target, prompt, and allowlist settings (add `--vision` to both only when testing that route):
+Run these four commands from the repository root after configuring the environment above. They publish the current helper and then send **real provider requests and real native input**:
 
 ```powershell
-npm run benchmark:real -- --mode=sequential --iterations=30 --full-uia --allow-unattended-input --out=./benchmarks/real-sequential.json
-npm run benchmark:real -- --mode=concurrent --iterations=30 --full-uia --allow-unattended-input --out=./benchmarks/real-concurrent.json
-npm run benchmark:compare -- ./benchmarks/real-sequential.json ./benchmarks/real-concurrent.json --readme=README.md --out=./benchmarks/real-comparison.json
+powershell -NoProfile -ExecutionPolicy Bypass -File .\native\WindowsAgent\build.ps1
+npm run benchmark:real -- --mode=sequential --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-sequential.json
+npm run benchmark:real -- --mode=concurrent --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-concurrent.json
+npm run benchmark:compare -- .\benchmarks\real-sequential.json .\benchmarks\real-concurrent.json --readme=README.md --out=.\benchmarks\real-comparison.json
 ```
 
-Each runner writes flushed JSON and a JSONL sidecar. `technicalGatePassed` covers only the contract, explicit acknowledgements, native JPEG metadata, requested media SHA-256/route parity, and requested full-UIA metadata. It never verifies Calculator outcome; `taskSuccessVerified` remains `false` until independent labels are analyzed separately. A failed/no-action trial stays in the pass-rate denominator.
+Sequential mode buffers the complete NDJSON response before execution; concurrent mode dispatches complete objects before EOF. After an explicitly acknowledged click, both re-resolve every successor by original UIA identity against a trusted fresh capture. External pre-handoff/post-action frame or intent changes—including input still queued when capture starts—foreground/target-metadata/allowlist mismatches, and missing acknowledgement reject the entire unexecuted remainder. Periodic and post-action captures are serialized; a stale poll cannot overwrite the revalidation epoch. Add `--vision` to **both** benchmark commands only for a matched vision pair. Report first-action and total acknowledged time separately: successor capture/revalidation cost must not be hidden or removed to improve a score.
 
-The comparator rejects mismatched model/prompt/target/NDJSON/media/capture/full-UIA/iteration settings and allowlist/adapter/native contracts. Percentiles use nearest rank; paired savings use only trials with finite first-action acknowledgement in both modes. Usage deltas are marked non-exact when either side omitted usage. Requested vision without provider `mediaIncluded:true`/`route:"vision"` evidence produces a warning, not a pass.
+Each runner writes flushed JSON and a JSONL sidecar. Exit `2` means `technicalGatePassed` failed: contract, explicit acknowledgements, native JPEG metadata, requested media SHA-256/route parity, or requested full-UIA metadata. It does not include the p95 latency gate or Calculator outcome. Inspect `aggregate.latencyGatePassed` separately; `taskSuccessVerified` remains `false` until independent labels are analyzed separately. A failed/no-action trial stays in the pass-rate denominator; a trial without a finite first-action sample also makes the coverage-aware latency gate fail.
+
+The comparator rejects mismatched model/prompt/target/NDJSON/media/capture/full-UIA/iteration settings and allowlist/adapter/native contracts. Percentiles use nearest rank; paired savings use only trials with finite first-action acknowledgement in both modes. `latencyGatePassed` is `null` only for zero trials, `false` when any trial lacks a finite nonnegative first-action sample or p95 is ≥1,000 ms, and `true` only with complete coverage and p95 strictly <1,000 ms. It is independent of technical evidence and task success. Usage deltas are marked non-exact when either side omitted usage. Requested vision without provider `mediaIncluded:true`/`route:"vision"` evidence produces a warning, not a pass.
 
 The comparator replaces only the block between these markers. Keep exactly one ordered pair; duplicate or misordered markers fail closed. If both are absent, it appends a new block.
 

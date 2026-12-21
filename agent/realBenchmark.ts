@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import { CueboltEngine, commandStaleReason } from '../src/engine/CueboltEngine';
+import {
+  CueboltEngine,
+  commandStaleReason,
+  rebaseTrustedCommand,
+  revalidationFrameError,
+  trustedTargetIdentity,
+} from '../src/engine/CueboltEngine';
 import { delay } from '../src/engine/async';
 import { eligibleElements, normalizeText } from '../src/engine/perception';
 import {
@@ -8,6 +14,10 @@ import {
   markCommandExecutorAck,
   markCommandExecutorStarted,
   markCommandQueued,
+  measureElapsed,
+  measureFinalIntentToAction,
+  measureLatestStimulusToAction,
+  measureNativePhaseAttribution,
   mergeCommandTiming,
   mergeRequestTiming,
   updateDeltaBeforeStreamEnd,
@@ -76,6 +86,8 @@ export interface BenchmarkDriver {
   capture(options: { mediaIncluded: boolean; captureMedia: boolean }): Promise<ScreenFrame>;
   createModel(options: { multiStep: boolean; hooks: BenchmarkModelHooks }): ModelAdapter;
   createExecutor(hooks: BenchmarkExecutorHooks): Executor;
+  /** Optional real-driver signal used to keep polling out of the click/ack window. */
+  nativeInputInFlight?(): boolean;
   contract?(multiStep: boolean): BenchmarkContract;
   close(): void | Promise<void>;
 }
@@ -153,6 +165,10 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     );
   }
 
+  nativeInputInFlight(): boolean {
+    return this.native.nativeInputInFlight;
+  }
+
   contract(multiStep: boolean): BenchmarkContract {
     const gemini = this.options.gemini;
     const adapter = {
@@ -218,6 +234,7 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     const provisional: ScreenFrame = {
       frameId: this.frameSequence + 1,
       capturedAt: snapshot.capturedAt,
+      foregroundHwnd: snapshotHwnd,
       uiVersion: this.uiVersion + 1,
       semanticHash: snapshot.semanticHash,
       scene: snapshot.scene,
@@ -246,6 +263,7 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     const frame: BenchmarkScreenFrame = {
       frameId: ++this.frameSequence,
       capturedAt: captured?.capturedAt ?? snapshot.capturedAt ?? Date.now(),
+      foregroundHwnd: snapshotHwnd,
       uiVersion: this.uiVersion,
       semanticHash: snapshot.semanticHash,
       scene: snapshot.scene,
@@ -362,7 +380,7 @@ export interface RealBenchmarkRun {
   startedAt: number;
   intentAt: number;
   finishedAt: number;
-  totalMs: number;
+  totalMs: number | null;
   firstActionMs: number | null;
   successfulClicks: number;
   expectedSteps: number;
@@ -389,6 +407,8 @@ export interface RealBenchmarkAggregate {
   meanMs: number | null;
   medianMs: number | null;
   p95Ms: number | null;
+  /** Null for zero trials; false for incomplete coverage or p95 >= 1,000 ms. */
+  latencyGatePassed: boolean | null;
   under1sPassRate: number | null;
   totalTokens: number;
   usageComplete: boolean;
@@ -446,7 +466,8 @@ class TrialContext {
   readonly actionRecorded = new WeakSet<Command>();
   captureCount = 0;
   activeExecutions = 0;
-  deferredCommands = 0;
+  actionBarrierCount = 0;
+  private readonly actionBarriers = new WeakSet<Command>();
   roundsCompleted = 0;
   engineStats: unknown;
 
@@ -470,6 +491,13 @@ class TrialContext {
 
   get completedProviderRequests(): number {
     return this.completedProviderRequestIds.size;
+  }
+
+  get deferredCommands(): number {
+    // Shared sequential/concurrent meaning: rejected before executor invocation.
+    // The currently failed action has executorStartedAt and is not deferred.
+    return [...this.commandTimings.values()].filter((timing) =>
+      timing.invalidatedAt !== undefined && timing.executorStartedAt === undefined).length;
   }
 
   beginIntent(): void {
@@ -503,7 +531,21 @@ class TrialContext {
   }
 
   executorHooks(fence: (command: Command) => void): BenchmarkExecutorHooks {
-    return { onAction: (command, ok, detail) => this.recordAction(command, ok, detail), fence };
+    return {
+      onAction: (command, ok, detail) => {
+        if (ok && !this.actionBarriers.has(command)) {
+          this.actionBarriers.add(command);
+          this.actionBarrierCount += 1;
+        }
+        this.recordAction(command, ok, detail);
+      },
+      fence,
+    };
+  }
+
+  settleAction(command: Command): void {
+    if (!this.actionBarriers.delete(command)) return;
+    this.actionBarrierCount = Math.max(0, this.actionBarrierCount - 1);
   }
 
   rememberTiming(timing: CommandTiming): void {
@@ -521,13 +563,24 @@ class TrialContext {
   recordProviderTiming(timing: GeminiRequestTiming): void {
     const previous = this.providerRequests.get(timing.requestId);
     const merged = mergeRequestTiming(previous, timing);
+    const terminalStatus = previous && ['completed', 'error', 'aborted'].includes(previous.finalStatus)
+      ? previous.finalStatus
+      : undefined;
+    for (const commandTiming of timing.commandTimings ?? []) this.rememberTiming(commandTiming);
     this.providerRequests.set(timing.requestId, {
       ...merged,
+      primaryAttempts: merged.attempts?.length ?? merged.primaryAttempts ?? 0,
+      fallbackUsed: merged.fallbackUsed === true,
+      fallbackModel: merged.fallbackModel ?? null,
+      finalStatus: terminalStatus ?? merged.finalStatus ?? (merged.error
+        ? 'error'
+        : merged.streamCompletedAt !== undefined ? 'completed' : 'streaming'),
       usage: merged.usage ? { ...merged.usage } : undefined,
       attempts: merged.attempts?.map((attempt) => ({ ...attempt, usage: attempt.usage ? { ...attempt.usage } : undefined })),
-      commandTimings: timing.commandTimings?.map((commandTiming) => ({ ...commandTiming })),
+      commandTimings: [...this.commandTimings.values()]
+        .filter((commandTiming) => commandTiming.requestId === timing.requestId)
+        .map((commandTiming) => ({ ...commandTiming })),
     });
-    for (const commandTiming of timing.commandTimings ?? []) this.rememberTiming(commandTiming);
     if (merged.streamCompletedAt !== undefined) this.completedProviderRequestIds.add(timing.requestId);
     this.lastProviderActionAt = this.now();
   }
@@ -540,7 +593,7 @@ class TrialContext {
   recordAction(command: Command, ok: boolean, detail: string): void {
     if (this.actionRecorded.has(command)) return;
     this.actionRecorded.add(command);
-    const actionAt = this.now();
+    const actionAt = ok ? (command.timing?.executorAckAt ?? this.now()) : this.now();
     if (ok) markCommandExecutorAck(command, actionAt);
     if (command.timing) this.rememberTiming({ ...command.timing });
     const boundedDetail = detail.slice(0, 500);
@@ -597,11 +650,9 @@ class TrialContext {
     const actions = this.actions.map((action) => actionRecord(action, this.intentAt));
     const first = this.actions.find((action) => action.ok && action.command.type === 'click');
     const finishedAt = this.now();
-    const firstActionMs = first ? first.actionAt - this.intentAt : null;
+    const firstActionMs = measureBenchmarkFirstAction(first);
     const errors = [...this.errors];
-    if (firstActionMs !== null && (!Number.isFinite(firstActionMs) || firstActionMs < 0)) {
-      errors.push('Invalid first-action clock delta');
-    }
+    if (first && firstActionMs === null) errors.push('Invalid first-action clock delta');
     const successfulClicks = this.successfulClicks;
     const acknowledgedStepsComplete = successfulClicks >= this.options.expectedSteps;
     return {
@@ -617,7 +668,7 @@ class TrialContext {
       startedAt: this.startedAt,
       intentAt: this.intentAt,
       finishedAt,
-      totalMs: Math.max(0, finishedAt - this.startedAt),
+      totalMs: measureElapsed(this.startedAt, finishedAt) ?? null,
       firstActionMs: firstActionMs !== null && Number.isFinite(firstActionMs) && firstActionMs >= 0 ? firstActionMs : null,
       successfulClicks,
       expectedSteps: this.options.expectedSteps,
@@ -697,6 +748,14 @@ function normalizeOptions(options: RealBenchmarkOptions): NormalizedBenchmarkOpt
   };
 }
 
+export function measureBenchmarkFirstAction(
+  action: { actionAt: number; command: Pick<Command, 'intentAt'> } | undefined,
+): number | null {
+  // Keep raw precision for nearest-rank acceptance; display metrics may round
+  // separately, but 999.6 ms must not be rounded up to 1,000 ms and rejected.
+  return action ? measureElapsed(action.command.intentAt, action.actionAt) ?? null : null;
+}
+
 function actionRecord(action: InternalAction, intentAt: number): Record<string, unknown> {
   const { command, ok, detail, actionAt } = action;
   const timing = command.timing;
@@ -712,14 +771,18 @@ function actionRecord(action: InternalAction, intentAt: number): Record<string, 
     actionAt,
     intentAt: command.intentAt,
     frameAt: command.frameAt,
-    finalIntentToActionMs: actionAt - command.intentAt,
-    latestStimulusToActionMs: actionAt - Math.max(command.intentAt, command.frameAt),
+    finalIntentToActionMs: measureFinalIntentToAction(command, actionAt),
+    latestStimulusToActionMs: measureLatestStimulusToAction(command, actionAt),
     route: command.route,
     origin: command.origin,
     parsedAt: timing?.parsedAt,
     queuedAt: timing?.queuedAt,
     dispatchedAt: timing?.dispatchedAt,
     executorStartedAt: timing?.executorStartedAt,
+    executorReceivedAt: timing?.executorReceivedAt,
+    nativeCallStartAt: timing?.nativeCallStartAt,
+    nativeCallReturnAt: timing?.nativeCallReturnAt,
+    ackSentAt: timing?.ackSentAt,
     executorAckAt: timing?.executorAckAt,
     streamCompletedAt: timing?.streamCompletedAt,
     deltaBeforeStreamEndMs: timing?.deltaBeforeStreamEndMs,
@@ -730,6 +793,8 @@ function actionRecord(action: InternalAction, intentAt: number): Record<string, 
     nativeValidationMs: timing?.nativeValidationMs,
     nativeSendInputMs: timing?.nativeSendInputMs,
     nativeTotalMs: timing?.nativeTotalMs,
+    nativeRoundTripMs: timing?.nativeRoundTripMs,
+    ...measureNativePhaseAttribution(command),
     invalidatedAt: timing?.invalidatedAt,
     invalidationReason: timing?.invalidationReason,
     intentRevision: command.intentRevision,
@@ -743,16 +808,25 @@ function staleError(reason: string): Error {
   return error;
 }
 
-function fenceDraft(draft: CommandDraft, frame: ScreenFrame, intent: IntentState, streamId: string, index: number, now: () => number): Command {
+function fenceDraft(
+  draft: CommandDraft,
+  frame: ScreenFrame,
+  intent: IntentState,
+  streamId: string,
+  index: number,
+  now: () => number,
+  multiStep: boolean,
+): Command {
   const timestamp = now();
   const timing: CommandTiming = {
     ...(draft.timing ?? {}),
     streamId: draft.timing?.streamId ?? streamId,
     requestId: draft.timing?.requestId ?? draft.requestId,
     commandIndex: draft.timing?.commandIndex !== undefined && draft.timing.commandIndex >= 0 ? draft.timing.commandIndex : index,
-    multiStep: true,
+    multiStep,
     parsedAt: draft.timing?.parsedAt ?? timestamp,
   };
+  const identity = trustedTargetIdentity(frame, draft.target);
   return {
     ...draft,
     timing,
@@ -762,6 +836,9 @@ function fenceDraft(draft: CommandDraft, frame: ScreenFrame, intent: IntentState
     frameId: frame.frameId,
     uiVersion: frame.uiVersion,
     semanticHash: frame.semanticHash,
+    foregroundHwnd: frame.foregroundHwnd,
+    targetUiaId: identity?.uiaId,
+    targetFingerprint: identity?.fingerprint,
     intentRevision: intent.revision,
     intentAt: intent.updatedAt,
     frameAt: frame.capturedAt,
@@ -774,6 +851,9 @@ function instrumentExecutor(executor: Executor, context: TrialContext): Executor
     validate: (command, frame) => executor.validate?.(command, frame) ?? true,
     execute: async (command, frame) => {
       context.activeExecutions += 1;
+      if (command.timing && command.timing.executorReceivedAt === undefined) {
+        command.timing.executorReceivedAt = context.now();
+      }
       try {
         await executor.execute(command, frame);
         // A return from execute() is not an acknowledgement. Real native clicks
@@ -787,6 +867,10 @@ function instrumentExecutor(executor: Executor, context: TrialContext): Executor
         throw error;
       } finally {
         context.activeExecutions -= 1;
+        // Sequential mode has no periodic producer; its next trusted capture is
+        // the explicit rebasing boundary. Concurrent mode settles in the engine
+        // hook only after that boundary and all successor updates finish.
+        if (context.options.mode === 'sequential') context.settleAction(command);
       }
     },
   };
@@ -830,12 +914,15 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
       }
       if (!done) throw new Error('Sequential model stream ended without a successful done/EOF event');
 
-      // Buffer and fence the complete response before the first handoff. The
-      // stream frame remains the authorization epoch; later captures are used
-      // only to detect change, never to rebase an old command onto new pixels.
+      // Buffer and fence the complete response before the first handoff. Only a
+      // capture immediately following an acknowledged click may rebase successors;
+      // an external/pre-action UI change remains fatal to this stream epoch.
       const streamFrame = currentFrame;
-      const commands = drafts.map((draft, index) => fenceDraft(draft, streamFrame, intent, streamId, index, context.now));
+      const commands = drafts.map((draft, index) =>
+        fenceDraft(draft, streamFrame, intent, streamId, index, context.now, options.multiStep));
       for (const command of commands) context.commandPhase(command, 'parsed');
+      let authorizedFrame = streamFrame;
+      let rebaseAfterAcknowledgedClick = false;
       let invalidatedReason: string | null = null;
       const dropFrom = (start: number, reason: string) => {
         for (let rest = start; rest < commands.length; rest += 1) {
@@ -847,7 +934,6 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
           context.commandPhase(stale, 'dropped');
           context.recordDrop(reason, stale);
         }
-        context.deferredCommands += Math.max(0, commands.length - start);
       };
       for (let index = 0; index < commands.length; index += 1) {
         // A sequential executor must not reuse the pre-response capture after
@@ -857,9 +943,41 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
         const latest = await driver.capture({ mediaIncluded: options.mediaIncluded, captureMedia: options.captureMedia });
         context.recordCapture(latest);
         currentFrame = latest;
-        if (latest.uiVersion !== streamFrame.uiVersion || latest.semanticHash !== streamFrame.semanticHash) {
+        if (rebaseAfterAcknowledgedClick && options.multiStep) {
+          invalidatedReason = revalidationFrameError(authorizedFrame, latest);
+          const replacements: Command[] = [];
+          if (!invalidatedReason) {
+            // Prepare every replacement before mutating the buffered plan. One
+            // bad successor invalidates the entire remainder, never a prefix.
+            for (let rest = index; rest < commands.length; rest += 1) {
+              const rebased = rebaseTrustedCommand(commands[rest], streamFrame, latest);
+              if ('reason' in rebased) {
+                invalidatedReason = `successor revalidation failed · ${rebased.reason}`;
+                break;
+              }
+              try {
+                if (!(instrumented.validate?.(rebased.command, latest) ?? true)) {
+                  invalidatedReason = 'successor revalidation failed · target is not allowlisted/valid in the fresh snapshot';
+                  break;
+                }
+              } catch (error) {
+                invalidatedReason = `successor revalidation failed · ${error instanceof Error ? error.message : String(error)}`;
+                break;
+              }
+              replacements.push(rebased.command);
+            }
+          }
+          if (!invalidatedReason) {
+            for (let offset = 0; offset < replacements.length; offset += 1) {
+              commands[index + offset] = replacements[offset];
+            }
+            authorizedFrame = latest;
+          }
+        } else if (latest.uiVersion !== authorizedFrame.uiVersion || latest.semanticHash !== authorizedFrame.semanticHash) {
           invalidatedReason = 'UI version changed before sequential handoff';
         }
+        // One post-action capture authorizes at most one rebasing boundary.
+        rebaseAfterAcknowledgedClick = false;
         if (invalidatedReason) {
           dropFrom(index, invalidatedReason);
           break;
@@ -887,18 +1005,21 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
           await instrumented.execute(command, currentFrame);
           // recordAction(), called explicitly by the executor, is the only
           // acknowledgement boundary. A bare Promise return is not evidence.
+          rebaseAfterAcknowledgedClick = options.multiStep && command.type === 'click' &&
+            command.timing?.executorAckAt !== undefined;
         } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          if (command.timing) {
+            if (command.timing.invalidatedAt === undefined) command.timing.invalidatedAt = context.now();
+            if (command.timing.invalidationReason === undefined) command.timing.invalidationReason = reason;
+          }
+          context.commandPhase(command, 'dropped');
+          context.recordDrop(reason, command);
+          // Every executor failure rejects the whole unexecuted remainder. The
+          // native fence additionally prevents another round for this intent.
+          dropFrom(index + 1, reason);
           if (error instanceof Error && error.name === 'StaleCommandError') {
             nativeFenceTripped = true;
-            if (command.timing) {
-              if (command.timing.invalidatedAt === undefined) command.timing.invalidatedAt = context.now();
-              if (command.timing.invalidationReason === undefined) command.timing.invalidationReason = error.message;
-            }
-            context.commandPhase(command, 'dropped');
-            context.recordDrop(error.message, command);
-            // The native fence rejected this stream epoch. Do not execute any
-            // later object from the same response, even if it was a wait.
-            dropFrom(index + 1, error.message);
             break;
           }
           throw error;
@@ -926,6 +1047,8 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
   }));
   const instrumented = instrumentExecutor(executor, context);
   const model = driver.createModel({ multiStep: options.multiStep, hooks: context.modelHooks() });
+  let postActionCaptureBusy = false;
+  let activeCapture: Promise<void> | null = null;
   const observedModel: ModelAdapter = {
     async *stream(input: ModelInput) {
       for await (const event of model.stream(input)) {
@@ -944,10 +1067,25 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
     // The benchmark may replan after a fresh capture. Every old stream and
     // queued command remains subject to the same epoch/UI/native fences.
     allowPostActionUiInference: true,
+    captureAfterAction: options.multiStep ? async () => {
+      postActionCaptureBusy = true;
+      try {
+        // A periodic capture may already be inside the helper when input ends.
+        // Serialize behind it; its completion guard will discard the stale frame.
+        if (activeCapture) await activeCapture;
+        const next = await driver.capture({ mediaIncluded: options.mediaIncluded, captureMedia: options.captureMedia });
+        currentFrame = next;
+        context.recordCapture(next);
+        return next;
+      } finally {
+        postActionCaptureBusy = false;
+      }
+    } : undefined,
     onCommandTiming: (command, phase) => {
       context.commandPhase(command, phase);
       if (phase === 'streamCompleted' && command.timing) context.markDone(command.timing.streamId);
     },
+    onExecutionSettled: (command) => context.settleAction(command),
     onEvent: (event) => {
       context.events.push({ ...event });
       if (event.type === 'drop') context.recordDrop(event.message);
@@ -961,14 +1099,18 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
   let producing = true;
   let captureBusy = false;
   let captureTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeCapture: Promise<void> | null = null;
   const produce = () => {
     if (!producing || captureBusy) return;
+    if (postActionCaptureBusy || context.activeExecutions > 0 || context.actionBarrierCount > 0 || driver.nativeInputInFlight?.()) {
+      if (options.captureIntervalMs >= 0) captureTimer = setTimeout(produce, options.captureIntervalMs);
+      return;
+    }
     captureBusy = true;
     activeCapture = (async () => {
       try {
         const next = await driver.capture({ mediaIncluded: options.mediaIncluded, captureMedia: options.captureMedia });
         if (!producing) return;
+        if (postActionCaptureBusy || context.activeExecutions > 0 || context.actionBarrierCount > 0 || driver.nativeInputInFlight?.()) return;
         currentFrame = next;
         context.recordCapture(next);
         engine?.pushFrame(next);
@@ -994,7 +1136,8 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
     const timeoutAt = context.now() + options.timeoutMs;
     while (true) {
       const snapshot = engine.getSnapshot();
-      const idle = snapshot.activeInference === null && (snapshot.actionQueueSize ?? 0) === 0 && context.activeExecutions === 0;
+      const idle = snapshot.activeInference === null && (snapshot.actionQueueSize ?? 0) === 0 &&
+        context.activeExecutions === 0 && context.actionBarrierCount === 0;
       const completed = context.completedStreams > 0;
       const quiet = context.now() - context.lastProviderActionAt >= options.quiesceMs;
       if (context.errors.length > 0) break;
@@ -1021,12 +1164,16 @@ export function summarizeRealRuns(runs: RealBenchmarkRun[]): RealBenchmarkAggreg
   const percentile = (p: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))] : null;
   const tokenValue = (run: RealBenchmarkRun) => run.usage.totalTokens ?? run.usage.totalTokenCount;
   const totalTokens = runs.reduce((sum, run) => sum + (typeof tokenValue(run) === 'number' && Number.isFinite(tokenValue(run)) ? Number(tokenValue(run)) : 0), 0);
+  const p95Ms = percentile(95);
+  const latencyGatePassed = runs.length === 0 ? null :
+    values.length !== runs.length ? false : p95Ms !== null && p95Ms < 1000;
   return {
     trials: runs.length,
     validLatencySamples: values.length,
     meanMs: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
     medianMs: percentile(50),
-    p95Ms: percentile(95),
+    p95Ms,
+    latencyGatePassed,
     under1sPassRate: runs.length ? values.filter((value) => value < 1000).length / runs.length : null,
     totalTokens,
     usageComplete: runs.length > 0 && runs.every((run) => typeof tokenValue(run) === 'number' && Number.isFinite(tokenValue(run))),
@@ -1123,8 +1270,9 @@ export async function runRealBenchmark(driver: BenchmarkDriver, rawOptions: Real
       'firstActionMs is final intent timestamp (after initial capture) to first explicit successful native executor acknowledgement; acknowledgement is not verified Calculator task success.',
       'taskComplete is null and taskSuccessVerified is false unless an independent outcome label is added later; acknowledgedStepsComplete is only a planned-click count.',
       'under1sPassRate uses all trials as its denominator, so a failed/no-action trial is not a pass. Percentiles use nearest rank.',
+      'latencyGatePassed is null only for zero trials, false when any trial lacks a finite nonnegative first-action sample or nearest-rank p95 >= 1,000 ms, and true only with complete coverage and p95 < 1,000 ms. It is separate from technical evidence and task-success gates.',
       'totalTokens sums reported provider usage; usageComplete=false means the total is a lower bound, not an exact session total.',
-      'UI/intent changes invalidate remaining multi-step commands. Expected application UI changes can therefore produce honest stale drops rather than a completed four-click task.',
+      'External UI/intent changes invalidate remaining multi-step commands. A trusted capture immediately after an acknowledged click may atomically rebase successors by unique original UIA identity; target metadata, bounds, foreground, allowlist, or completeness mismatches still drop the whole remainder.',
       'GenerateContent is stateless; no Interactions API server-side conversation store is used. HTTP 503 UNAVAILABLE receives at most one short-backoff retry before any command emission.',
     ],
   };

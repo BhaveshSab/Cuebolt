@@ -11,8 +11,11 @@ import {
   markCommandDispatched,
   markCommandExecutorStarted,
   markCommandQueued,
+  measureFinalIntentToAction,
+  measureLatestStimulusToAction,
   type CommandTiming,
 } from './telemetry';
+import { uiaIdentity } from './perception';
 import {
   AudioChunk,
   Command,
@@ -25,6 +28,7 @@ import {
   ModelInput,
   ScreenFrame,
   TranscriptUpdate,
+  UiElement,
   defaultStats,
 } from './types';
 
@@ -44,6 +48,96 @@ interface StreamEpoch {
   semanticHash: string;
   intentRevision: number;
   multiStep: boolean;
+  /** Original prompt frame: model compact IDs always refer to this frame. */
+  sourceFrame: ScreenFrame;
+  /** Latest frame trusted after an acknowledged-click revalidation. */
+  revalidatedFrame?: ScreenFrame;
+}
+
+export interface TrustedTargetIdentity {
+  uiaId: string;
+  fingerprint: string;
+}
+
+/** Only stable target metadata is compared; focus and display text are deliberately excluded. */
+function targetFingerprint(element: UiElement): string {
+  return JSON.stringify({
+    uiaId: uiaIdentity(element),
+    label: element.label,
+    kind: element.kind,
+    controlType: element.controlType,
+    controlPatterns: element.controlPatterns,
+    enabled: element.enabled,
+    offscreen: element.offscreen,
+    rect: element.rect,
+  });
+}
+
+export function trustedTargetIdentity(frame: ScreenFrame, target: string | undefined): TrustedTargetIdentity | null {
+  if (!target) return null;
+  const matches = frame.scene.elements.filter((element) => element.id === target);
+  if (matches.length !== 1) return null;
+  const element = matches[0];
+  const identity = uiaIdentity(element);
+  if (!identity) return null;
+  return { uiaId: identity, fingerprint: targetFingerprint(element) };
+}
+
+function commandTargetKey(command: Command): string | undefined {
+  return command.targetUiaId ?? command.target;
+}
+
+export type RebasedCommand = { command: Command } | { reason: string };
+
+/** Re-resolve a trusted command against a fresh frame without trusting its old compact ID. */
+export function rebaseTrustedCommand(command: Command, sourceFrame: ScreenFrame, nextFrame: ScreenFrame): RebasedCommand {
+  const original = command.targetUiaId && command.targetFingerprint
+    ? { uiaId: command.targetUiaId, fingerprint: command.targetFingerprint }
+    : trustedTargetIdentity(sourceFrame, command.target);
+  const frameFields = {
+    frameId: nextFrame.frameId,
+    uiVersion: nextFrame.uiVersion,
+    semanticHash: nextFrame.semanticHash,
+    foregroundHwnd: nextFrame.foregroundHwnd,
+    frameAt: nextFrame.capturedAt,
+  };
+  if (!command.target) {
+    if (command.frameSensitive === false) return { command: { ...command, ...frameFields } };
+    return { reason: 'successor has no exact target identity' };
+  }
+  if (!original) return { reason: 'original target identity is unavailable' };
+  const matches = nextFrame.scene.elements.filter((element) => uiaIdentity(element) === original.uiaId);
+  if (matches.length !== 1) return { reason: `original UIA identity ${original.uiaId} is not unique in the fresh snapshot` };
+  const target = matches[0];
+  if (targetFingerprint(target) !== original.fingerprint) {
+    return { reason: `target metadata changed for original UIA identity ${original.uiaId}` };
+  }
+  return {
+    command: {
+      ...command,
+      ...frameFields,
+      target: target.id,
+      targetUiaId: original.uiaId,
+      targetFingerprint: original.fingerprint,
+    },
+  };
+}
+
+/** Validate the trusted capture boundary shared by interactive and benchmark revalidation. */
+export function revalidationFrameError(source: ScreenFrame, next: ScreenFrame): string | null {
+  if (source.foregroundHwnd !== undefined || next.foregroundHwnd !== undefined) {
+    if (!source.foregroundHwnd || !next.foregroundHwnd || source.foregroundHwnd !== next.foregroundHwnd) {
+      return 'foreground window changed during post-action capture';
+    }
+  } else if (source.scene.title !== next.scene.title) {
+    // Legacy adapter-only frames have no HWND; live native frames must supply it.
+    return 'foreground window title changed during post-action capture';
+  }
+  if (source.scene.accessibility === 'ui-automation' &&
+      (next.scene.accessibility !== 'ui-automation' || next.scene.accessibilityTruncated !== false)) {
+    return 'fresh UIA snapshot is incomplete or unverified';
+  }
+  return null;
 }
 
 /**
@@ -98,8 +192,10 @@ export class CueboltEngine {
 
   private active: ActiveInference | null = null;
   private streamSequence = 0;
+  private localCommandSequence = 0;
   private readonly streamEpochs = new Map<string, StreamEpoch>();
   private readonly invalidatedStreamIds = new Set<string>();
+  private readonly completedStreamIds = new Set<string>();
   private running = false;
   private started = false;
   private lastInferenceAt = Number.NEGATIVE_INFINITY;
@@ -116,6 +212,11 @@ export class CueboltEngine {
   private readonly seenFinalUtterances = new Set<string>();
   private lastFrameChangeVersion = 0;
   private lastIntentChangeVersion = 0;
+  /** Synchronous producer sequence numbers close the queue-callback race during capture. */
+  private frameInputVersion = 0;
+  private intentInputVersion = 0;
+  private frameInputPending = 0;
+  private intentInputPending = 0;
   private readonly completedClickTargets = new Set<string>();
 
   constructor(private readonly options: EngineOptions) {
@@ -144,6 +245,10 @@ export class CueboltEngine {
   pushFrame(frame: ScreenFrame): boolean {
     const replaced = this.frameQueue.pushLatest(frame);
     if (replaced === null) return false;
+    this.frameInputVersion += 1;
+    // pushLatest reports queued values coalesced away by this producer. Keep
+    // the pending count aligned with values that observe() can still deliver.
+    this.frameInputPending = Math.max(0, this.frameInputPending - replaced) + 1;
     this.stats.framesSeen += 1;
     // Frames replaced before observe() ever saw them are backpressure, not errors.
     if (replaced > 0) this.stats.framesCoalesced += replaced;
@@ -152,6 +257,12 @@ export class CueboltEngine {
 
   pushAudio(chunk: AudioChunk): boolean {
     const pushed = this.audioQueue.push(chunk);
+    // Audio may asynchronously become an intent replacement. Reject capture
+    // authorization conservatively instead of racing the queued transcription.
+    if (pushed) {
+      this.intentInputVersion += 1;
+      this.intentInputPending += 1;
+    }
     if (!pushed && this.running) {
       this.stats.queueDropped += 1;
       this.emit('drop', 'audio input queue full · audio adapter must slow down', 'warning');
@@ -208,6 +319,7 @@ export class CueboltEngine {
 
       // Always retain the freshest pixels, even when they do not justify inference.
       this.frameSlot.replace(frame);
+      this.frameInputPending = Math.max(0, this.frameInputPending - 1);
 
       if (!semanticChange) {
         this.stats.framesCoalesced += 1;
@@ -225,58 +337,62 @@ export class CueboltEngine {
 
   private async listen(): Promise<void> {
     for await (const chunk of this.audioQueue) {
-      if (!this.running) break;
-      const previous = this.intentSlot.value;
-      let update: TranscriptUpdate;
       try {
-        update = this.options.transcribe
-          ? await this.options.transcribe(chunk, previous, this.listenAbort.signal)
-          : {
-              text: chunk.text ?? '',
-              final: chunk.final,
-              ...(chunk.utteranceId ? { utteranceId: chunk.utteranceId } : {}),
-            };
-      } catch (error) {
-        if (isAbortError(error) || this.listenAbort.signal.aborted) break;
-        this.emit('system', `STT error · ${errorMessage(error)}`, 'warning');
-        continue;
-      }
-      if (!this.running) break;
-      const utteranceId = update.utteranceId ?? chunk.utteranceId;
-      if (update.final && utteranceId) {
-        // Provider retries can arrive after a newer utterance. Deduplicate the
-        // stable ID across the session, not just against the previous text.
-        if (this.seenFinalUtterances.has(utteranceId)) continue;
-        this.seenFinalUtterances.add(utteranceId);
-        while (this.seenFinalUtterances.size > 256) {
-          const oldest = this.seenFinalUtterances.values().next().value;
-          if (oldest === undefined) break;
-          this.seenFinalUtterances.delete(oldest);
+        if (!this.running) break;
+        const previous = this.intentSlot.value;
+        let update: TranscriptUpdate;
+        try {
+          update = this.options.transcribe
+            ? await this.options.transcribe(chunk, previous, this.listenAbort.signal)
+            : {
+                text: chunk.text ?? '',
+                final: chunk.final,
+                ...(chunk.utteranceId ? { utteranceId: chunk.utteranceId } : {}),
+              };
+        } catch (error) {
+          if (isAbortError(error) || this.listenAbort.signal.aborted) break;
+          this.emit('system', `STT error · ${errorMessage(error)}`, 'warning');
+          continue;
         }
-      }
-      const distinctFinalUtterance = update.final && previous?.final === true &&
-        utteranceId !== undefined && utteranceId !== previous.utteranceId;
-      const changed =
-        !previous || previous.text !== update.text || previous.final !== update.final || distinctFinalUtterance;
-      if (!changed) continue;
+        if (!this.running) break;
+        const utteranceId = update.utteranceId ?? chunk.utteranceId;
+        if (update.final && utteranceId) {
+          // Provider retries can arrive after a newer utterance. Deduplicate the
+          // stable ID across the session, not just against the previous text.
+          if (this.seenFinalUtterances.has(utteranceId)) continue;
+          this.seenFinalUtterances.add(utteranceId);
+          while (this.seenFinalUtterances.size > 256) {
+            const oldest = this.seenFinalUtterances.values().next().value;
+            if (oldest === undefined) break;
+            this.seenFinalUtterances.delete(oldest);
+          }
+        }
+        const distinctFinalUtterance = update.final && previous?.final === true &&
+          utteranceId !== undefined && utteranceId !== previous.utteranceId;
+        const changed =
+          !previous || previous.text !== update.text || previous.final !== update.final || distinctFinalUtterance;
+        if (!changed) continue;
 
-      const next: IntentState = {
-        ...update,
-        ...(utteranceId ? { utteranceId } : {}),
-        revision: (previous?.revision ?? 0) + 1,
-        updatedAt: chunk.at ?? this.now(),
-      };
-      this.intentSlot.replace(next);
-      this.invalidateChangedMultiStepStreams();
-      this.stats.intentRevisions += 1;
-      this.emit(
-        'intent',
-        `${next.final ? 'final' : 'interim'} #${next.revision} · “${next.text || '…'}”`,
-        next.final ? 'live' : 'muted',
-      );
-      if (!next.final) this.prewarm(next);
-      // Interim edits wake the supervisor too: it can cancel old work immediately.
-      this.lastIntentChangeVersion = this.changes.notify();
+        const next: IntentState = {
+          ...update,
+          ...(utteranceId ? { utteranceId } : {}),
+          revision: (previous?.revision ?? 0) + 1,
+          updatedAt: chunk.at ?? this.now(),
+        };
+        this.intentSlot.replace(next);
+        this.invalidateChangedMultiStepStreams();
+        this.stats.intentRevisions += 1;
+        this.emit(
+          'intent',
+          `${next.final ? 'final' : 'interim'} #${next.revision} · “${next.text || '…'}”`,
+          next.final ? 'live' : 'muted',
+        );
+        if (!next.final) this.prewarm(next);
+        // Interim edits wake the supervisor too: it can cancel old work immediately.
+        this.lastIntentChangeVersion = this.changes.notify();
+      } finally {
+        this.intentInputPending = Math.max(0, this.intentInputPending - 1);
+      }
     }
   }
 
@@ -446,6 +562,7 @@ export class CueboltEngine {
         semanticHash: frame.semanticHash,
         intentRevision: intent.revision,
         multiStep: this.streamedMultiStep,
+        sourceFrame: frame,
       });
       this.active = active;
       this.lastInferenceAt = active.startedAt;
@@ -711,6 +828,14 @@ export class CueboltEngine {
         continue;
       }
       if (event.type === 'done') {
+        if (input.streamId) {
+          this.completedStreamIds.add(input.streamId);
+          while (this.completedStreamIds.size > 256) {
+            const oldest = this.completedStreamIds.values().next().value;
+            if (oldest === undefined) break;
+            this.completedStreamIds.delete(oldest);
+          }
+        }
         // Gemini records the provider EOF itself. This fallback gives other
         // adapters the same diagnostics without mislabeling aborts as EOF.
         const completedAt = this.now();
@@ -728,7 +853,15 @@ export class CueboltEngine {
       const timing = command.timing!;
       if (timing.commandIndex < 0) timing.commandIndex = commandIndex;
       commandIndex += 1;
+      // Register every parsed object before any revalidation early-continue so
+      // rejected late successors still receive EOF and ordinal telemetry.
       streamTimings.push(timing);
+      const revalidationError = this.commandRevalidationErrors.get(command);
+      if (revalidationError) {
+        this.recordInvalidatedCommand(command, revalidationError);
+        this.invalidateCommandSuccessors(command, revalidationError);
+        continue;
+      }
       const invalidated = this.streamInvalidationReason(command);
       if (invalidated) {
         this.recordInvalidatedCommand(command, invalidated);
@@ -744,7 +877,9 @@ export class CueboltEngine {
   private fenceCommand(draft: CommandDraft, input: ModelInput, origin: 'local' | 'model'): Command {
     const now = this.now();
     const timing: CommandTiming = draft.timing ?? {
-      streamId: input.streamId ?? `local-${this.streamSequence}`,
+      streamId: origin === 'local'
+        ? `local-${++this.localCommandSequence}`
+        : input.streamId ?? draft.requestId ?? `model-${this.streamSequence}`,
       requestId: origin === 'local' ? undefined : draft.requestId,
       // Model ordinals are assigned by runInference; -1 distinguishes an
       // engine-created timing from a trusted adapter-supplied ordinal.
@@ -752,7 +887,8 @@ export class CueboltEngine {
       multiStep: origin === 'model' && input.multiStep === true,
       parsedAt: now,
     };
-    return {
+    const identity = trustedTargetIdentity(input.frame, draft.target);
+    const command: Command = {
       ...draft,
       // Trusted routing metadata is assigned here, never accepted from model
       // JSON. Keep the adapter's provider route/request id when present.
@@ -763,12 +899,29 @@ export class CueboltEngine {
       frameId: input.frame.frameId,
       uiVersion: input.frame.uiVersion,
       semanticHash: input.frame.semanticHash,
+      foregroundHwnd: input.frame.foregroundHwnd,
+      targetUiaId: identity?.uiaId,
+      targetFingerprint: identity?.fingerprint,
       intentRevision: input.intent.revision,
       intentAt: input.intent.updatedAt,
       frameAt: input.frame.capturedAt,
       completedAt: now,
     };
+    if (origin === 'model' && timing.multiStep && timing.streamId) {
+      const epoch = this.streamEpochs.get(timing.streamId);
+      if (epoch?.revalidatedFrame) {
+        const rebased = rebaseTrustedCommand(command, epoch.sourceFrame, epoch.revalidatedFrame);
+        if ('reason' in rebased) {
+          this.commandRevalidationErrors.set(command, rebased.reason);
+        } else {
+          Object.assign(command, rebased.command);
+        }
+      }
+    }
+    return command;
   }
+
+  private readonly commandRevalidationErrors = new WeakMap<Command, string>();
 
   private finishLocalAttempt(
     command: Command,
@@ -785,124 +938,276 @@ export class CueboltEngine {
   }
 
   private isDuplicateClick(command: Command): boolean {
+    const target = commandTargetKey(command);
     return command.type === 'click'
-      && Boolean(command.target)
+      && Boolean(target)
       && command.intentRevision === this.completedClickRevision
-      && this.completedClickTargets.has(command.target!);
+      && this.completedClickTargets.has(target!);
   }
 
   private recordCompletedClick(command: Command): void {
-    if (command.type !== 'click' || !command.target) return;
+    const target = commandTargetKey(command);
+    if (command.type !== 'click' || !target) return;
     if (command.intentRevision !== this.completedClickRevision) {
       this.completedClickRevision = command.intentRevision;
       this.completedClickTargets.clear();
     }
-    this.completedClickTargets.add(command.target);
+    this.completedClickTargets.add(target);
+  }
+
+  private shouldRevalidateAfterAction(command: Command): boolean {
+    const timing = command.timing;
+    if (!this.streamedMultiStep || command.type !== 'click' || !timing?.multiStep ||
+        !timing.streamId || timing.executorAckAt === undefined || !this.options.captureAfterAction) return false;
+    const epoch = this.streamEpochs.get(timing.streamId);
+    if (!epoch || this.invalidatedStreamIds.has(timing.streamId)) return false;
+    // Do not add a capture to a finished single-click stream. An open provider
+    // stream may still supply successors, so it does need the fresh snapshot.
+    return (this.active?.streamId === timing.streamId && !this.completedStreamIds.has(timing.streamId)) ||
+      this.actionQueue.snapshot().some((pending) => pending.timing?.streamId === timing.streamId);
+  }
+
+  private async revalidateAfterAcknowledgedClick(command: Command): Promise<string | null> {
+    const timing = command.timing!;
+    const streamId = timing.streamId!;
+    const epoch = this.streamEpochs.get(streamId);
+    const capture = this.options.captureAfterAction;
+    if (!epoch || !capture) return 'post-action revalidation is not configured';
+    // A producer can have submitted input whose queue callback has not run yet.
+    // Do not mistake the old slot for a quiet epoch in that case.
+    if (this.frameInputPending !== 0) return 'frame input pending before post-action capture';
+    if (this.intentInputPending !== 0) return 'intent input pending before post-action capture';
+    const frameVersion = this.frameSlot.version;
+    const intentVersion = this.intentSlot.version;
+    const frameInputVersion = this.frameInputVersion;
+    const intentInputVersion = this.intentInputVersion;
+    let next: ScreenFrame | null;
+    try {
+      next = await capture(command);
+    } catch (error) {
+      return `post-action UIA snapshot failed · ${errorMessage(error)}`;
+    }
+    if (!next) return 'post-action UIA snapshot unavailable';
+    // LatestSlot.version changes for every external replacement, even when a
+    // broken producer reuses the same semantic hash/UI version. Only the frame
+    // returned by this trusted callback may authorize the next stream epoch.
+    if (this.frameSlot.version !== frameVersion || this.frameInputVersion !== frameInputVersion ||
+        this.frameInputPending !== 0) {
+      return 'frame changed during post-action capture';
+    }
+    if (this.intentSlot.version !== intentVersion || this.intentInputVersion !== intentInputVersion ||
+        this.intentInputPending !== 0) {
+      return 'intent changed during post-action capture';
+    }
+    if (this.invalidatedStreamIds.has(streamId)) return 'stream invalidated during post-action capture';
+    const intent = this.intentSlot.value;
+    if (!intent?.final || intent.revision !== command.intentRevision) return 'intent epoch changed during post-action capture';
+    const source = epoch.sourceFrame;
+    const frameError = revalidationFrameError(source, next);
+    if (frameError) return frameError;
+
+    // Prepare every replacement before mutating the queue. Any failure drops
+    // the whole remainder rather than leaving a partially rebased plan.
+    const pending = this.actionQueue.snapshot().filter((candidate) => candidate.timing?.streamId === streamId);
+    const replacements = new Map<Command, Command>();
+    for (const successor of pending) {
+      const rebased = rebaseTrustedCommand(successor, source, next);
+      if ('reason' in rebased) return `successor revalidation failed · ${rebased.reason}`;
+      try {
+        if (!(this.options.executor.validate?.(rebased.command, next) ?? true)) {
+          return 'successor revalidation failed · target is not allowlisted/valid in the fresh snapshot';
+        }
+      } catch (error) {
+        return `successor revalidation failed · ${errorMessage(error)}`;
+      }
+      replacements.set(successor, rebased.command);
+    }
+    if (pending.length > 0) {
+      const result = this.actionQueue.updateWhere(
+        (candidate) => candidate.timing?.streamId === streamId,
+        (candidate) => replacements.get(candidate) ?? null,
+      );
+      if (result.removed.length > 0) return 'successor queue changed during post-action revalidation';
+    }
+
+    epoch.uiVersion = next.uiVersion;
+    epoch.semanticHash = next.semanticHash;
+    epoch.revalidatedFrame = next;
+    this.frameSlot.replace(next);
+    if (this.active?.streamId === streamId) {
+      this.active.uiVersion = next.uiVersion;
+      this.active.semanticHash = next.semanticHash;
+    }
+    this.emit('system', `stream ${streamId} revalidated after acknowledged click · UI v${next.uiVersion}`, 'muted');
+    return null;
+  }
+
+  private dropRevalidatedSuccessors(command: Command, reason: string): void {
+    const timing = command.timing;
+    if (!timing?.streamId) return;
+    const removed = this.invalidatePendingStream(timing.streamId, true, reason);
+    if (this.active?.streamId === timing.streamId && !this.active.controller.signal.aborted) {
+      this.active.controller.abort();
+    }
+    this.emit('drop', `stream ${timing.streamId} successor revalidation failed · ${reason}; ${removed.length} queued command(s) dropped`, 'warning');
   }
 
   private async execute(): Promise<void> {
     for await (const command of this.actionQueue) {
-      if (!this.running) break;
-      const frame = this.frameSlot.value;
-      const intent = this.intentSlot.value;
-      const staleReason = this.streamInvalidationReason(command) ?? commandStaleReason(command, frame, intent);
-
-      if (staleReason) {
-        this.recordInvalidatedCommand(command, staleReason);
-        this.invalidateCommandSuccessors(command, staleReason);
-        this.finishLocalAttempt(command, 'failed', true);
-        continue;
-      }
-
-      // A click can change UI v1 → v2 and wake another inference for the same
-      // final intent. Do not repeat that successful target; different targets
-      // still allow multi-step plans, and a new intent revision rearms clicks.
-      if (this.isDuplicateClick(command)) {
-        this.finishLocalAttempt(command, 'duplicate');
-        this.stats.commandsDuplicate += 1;
-        this.emit(
-          'drop',
-          `duplicate click dropped · ${command.target} already completed for intent #${command.intentRevision}`,
-          'warning',
-        );
-        continue;
-      }
-
-      let valid = true;
       try {
-        valid = this.options.executor.validate?.(command, frame!) ?? true;
-      } catch (error) {
-        valid = false;
-        this.emit('drop', `validation error · ${errorMessage(error)}`, 'warning');
-      }
-      if (!valid) {
-        const reason = 'target unavailable or unsupported operation';
-        this.recordInvalidCommand(command, reason);
-        this.invalidateCommandSuccessors(command, reason);
-        continue;
-      }
+        // Even a command dequeued as the loop stops must release its barrier.
+        if (!this.running) break;
+        // A successor may have arrived while the post-action capture was in
+        // flight. Re-resolve it against the latest trusted stream frame before
+        // evaluating staleness; external frames never satisfy this condition.
+        const streamId = command.timing?.streamId;
+        const epoch = streamId ? this.streamEpochs.get(streamId) : undefined;
+        const latestTrusted = this.frameSlot.value;
+        if (epoch?.revalidatedFrame && latestTrusted &&
+            latestTrusted.uiVersion === epoch.uiVersion && latestTrusted.semanticHash === epoch.semanticHash &&
+            !this.invalidatedStreamIds.has(streamId!)) {
+          const rebased = rebaseTrustedCommand(command, epoch.sourceFrame, epoch.revalidatedFrame);
+          if ('reason' in rebased) {
+            this.recordInvalidatedCommand(command, rebased.reason);
+            this.invalidateCommandSuccessors(command, rebased.reason);
+            continue;
+          }
+          Object.assign(command, rebased.command);
+        }
+        const frame = this.frameSlot.value;
+        const intent = this.intentSlot.value;
+        const staleReason = this.streamInvalidationReason(command) ?? commandStaleReason(command, frame, intent);
 
-      // dispatchedAt was recorded at the validated bounded-queue handoff.
-      // Record the actual invocation separately so queueing delay is visible.
-      const executorStartedAt = this.now();
-      if (command.timing && command.timing.dispatchedAt === undefined) {
-        markCommandDispatched(command, executorStartedAt);
-        this.notifyCommandTiming(command, 'dispatched');
-      }
-      markCommandExecutorStarted(command, executorStartedAt);
-      this.notifyCommandTiming(command, 'executorStarted');
-      this.emit('execute', `${command.type} · ${command.label}`, 'live');
-      try {
-        await this.options.executor.execute(command, frame!);
-        // Executor return means only that the call returned. Trusted executors
-        // report input acknowledgement through their explicit action callback;
-        // the engine must not turn an arbitrary return into native evidence.
-        // Spatial executors must repeat their own fence after every await: a click
-        // is allowed to change the UI, so the engine cannot use the old UI version
-        // as a post-condition here. Intent changes are still always fatal.
-        const currentIntent = this.intentSlot.value;
-        if (!currentIntent?.final || currentIntent.revision !== command.intentRevision) {
-          const reason = 'post-execution fence · intent epoch changed';
-          this.recordInvalidatedCommand(command, reason);
-          this.invalidateCommandSuccessors(command, reason);
+        if (staleReason) {
+          this.recordInvalidatedCommand(command, staleReason);
+          this.invalidateCommandSuccessors(command, staleReason);
           this.finishLocalAttempt(command, 'failed', true);
           continue;
         }
-        this.recordCompletedClick(command);
-        if (command.type === 'wait' && (command.text ?? '').trim().length === 0) {
-          // Untexted wait is the strict prompt's non-command response. Timed
-          // waits retain the existing UI-driven multi-step replanning behavior.
-          this.completedNoOpRevision = command.intentRevision;
+
+        // A click can change UI v1 → v2 and wake another inference for the same
+        // final intent. Do not repeat that successful target; different targets
+        // still allow multi-step plans, and a new intent revision rearms clicks.
+        if (this.isDuplicateClick(command)) {
+          this.finishLocalAttempt(command, 'duplicate');
+          this.stats.commandsDuplicate += 1;
+          this.emit(
+            'drop',
+            `duplicate click dropped · ${command.target} already completed for intent #${command.intentRevision}`,
+            'warning',
+          );
+          continue;
         }
-        this.finishLocalAttempt(command, 'succeeded');
-        this.stats.commandsExecuted += 1;
-        if (command.frameSensitive !== false) {
-          // For a multi-step task, measure from the latest stimulus (the new UI
-          // frame or a revised intent), not from the original instruction forever.
-          const stimulusAt = Math.max(command.intentAt, command.frameAt);
-          const latency = this.now() - stimulusAt;
-          this.stats.lastLatencyMs = latency;
-          this.stats.latencySamples.push(latency);
-          if (this.stats.latencySamples.length > 128) this.stats.latencySamples.shift();
-          this.emit('action', `${command.label} · ${Math.round(latency)} ms stimulus → action`, 'success', latency);
-        } else {
-          this.emit('action', `${command.label} · complete`, 'success');
+
+        let valid = true;
+        try {
+          valid = this.options.executor.validate?.(command, frame!) ?? true;
+        } catch (error) {
+          valid = false;
+          this.emit('drop', `validation error · ${errorMessage(error)}`, 'warning');
         }
-      } catch (error) {
-        if (error instanceof Error && error.name === 'StaleCommandError') {
-          this.stats.commandsStale += 1;
-          this.markCommandInvalidated(command, error.message);
-          this.invalidateCommandSuccessors(command, error.message);
-          this.suppressFencedIntent(command);
-          this.emit('drop', `execution fence · ${error.message}`, 'warning');
-        } else {
-          const reason = `execution failed · ${errorMessage(error)}`;
-          this.stats.executionErrors += 1;
-          this.markCommandInvalidated(command, reason);
+        if (!valid) {
+          const reason = 'target unavailable or unsupported operation';
+          this.recordInvalidCommand(command, reason);
           this.invalidateCommandSuccessors(command, reason);
-          this.emit('drop', reason, 'warning');
+          continue;
         }
-        this.finishLocalAttempt(command, 'failed', true);
+
+        // dispatchedAt was recorded at the validated bounded-queue handoff.
+        // Record the actual invocation separately so queueing delay is visible.
+        const executorStartedAt = this.now();
+        if (command.timing && command.timing.dispatchedAt === undefined) {
+          markCommandDispatched(command, executorStartedAt);
+          this.notifyCommandTiming(command, 'dispatched');
+        }
+        markCommandExecutorStarted(command, executorStartedAt);
+        this.notifyCommandTiming(command, 'executorStarted');
+        this.emit('execute', `${command.type} · ${command.label}`, 'live');
+        try {
+          if (command.timing && command.timing.executorReceivedAt === undefined) {
+            command.timing.executorReceivedAt = this.now();
+          }
+          await this.options.executor.execute(command, frame!);
+          // A trusted revalidation boundary must never be bypassed by a bare
+          // executor return. Legacy virtual executors without captureAfterAction
+          // retain their diagnostic-only behavior, but this live multi-step path
+          // fails closed before any successor can be released.
+          if (command.type === 'click' && this.streamedMultiStep && command.timing?.multiStep &&
+              this.options.captureAfterAction && command.timing.executorAckAt === undefined) {
+            throw new Error('Executor returned without explicit successful click acknowledgement');
+          }
+          // Executor return means only that the call returned. Trusted executors
+          // report input acknowledgement through their explicit action callback;
+          // the engine must not turn an arbitrary return into native evidence.
+          // Spatial executors must repeat their own fence after every await: a click
+          // is allowed to change the UI, so the engine cannot use the old UI version
+          // as a post-condition here. Intent changes are still always fatal.
+          const currentIntent = this.intentSlot.value;
+          if (!currentIntent?.final || currentIntent.revision !== command.intentRevision) {
+            const reason = 'post-execution fence · intent epoch changed';
+            this.recordInvalidatedCommand(command, reason);
+            this.invalidateCommandSuccessors(command, reason);
+            this.finishLocalAttempt(command, 'failed', true);
+            continue;
+          }
+          const revalidationError = this.shouldRevalidateAfterAction(command)
+            ? await this.revalidateAfterAcknowledgedClick(command)
+            : null;
+          this.recordCompletedClick(command);
+          if (command.type === 'wait' && (command.text ?? '').trim().length === 0) {
+            // Untexted wait is the strict prompt's non-command response. Timed
+            // waits retain the existing UI-driven multi-step replanning behavior.
+            this.completedNoOpRevision = command.intentRevision;
+          }
+          this.finishLocalAttempt(command, 'succeeded');
+          this.stats.commandsExecuted += 1;
+          const acknowledgedAt = command.timing?.executorAckAt;
+          if (command.frameSensitive !== false && acknowledgedAt !== undefined) {
+            // The explicit executor callback is the acknowledgement boundary. Do
+            // not sample a later post-return clock and call it the same metric.
+            const finalLatency = measureFinalIntentToAction(command, acknowledgedAt);
+            const stimulusLatency = measureLatestStimulusToAction(command, acknowledgedAt);
+            if (finalLatency === undefined || stimulusLatency === undefined) {
+              this.emit('action', `${command.label} · acknowledged · invalid latency clock evidence`, 'warning');
+            } else {
+              this.stats.lastLatencyMs = finalLatency;
+              this.stats.latencySamples.push(finalLatency);
+              if (this.stats.latencySamples.length > 128) this.stats.latencySamples.shift();
+              this.emit(
+                'action',
+                `${command.label} · ${finalLatency} ms final intent → ack · ${stimulusLatency} ms latest stimulus`,
+                'success',
+                finalLatency,
+              );
+            }
+          } else {
+            // A bare virtual-executor return is not an acknowledgement and must
+            // not manufacture a latency sample or an acknowledgement timestamp.
+            this.emit('action', `${command.label} · complete · acknowledgement not reported`, 'success');
+          }
+          if (revalidationError) {
+            // The acknowledged click remains an acknowledged click; only its
+            // not-yet-executed successors are rejected.
+            this.dropRevalidatedSuccessors(command, revalidationError);
+          }
+        } catch (error) {
+          if (error instanceof Error && error.name === 'StaleCommandError') {
+            this.stats.commandsStale += 1;
+            this.markCommandInvalidated(command, error.message);
+            this.invalidateCommandSuccessors(command, error.message);
+            this.suppressFencedIntent(command);
+            this.emit('drop', `execution fence · ${error.message}`, 'warning');
+          } else {
+            const reason = `execution failed · ${errorMessage(error)}`;
+            this.stats.executionErrors += 1;
+            this.markCommandInvalidated(command, reason);
+            this.invalidateCommandSuccessors(command, reason);
+            this.emit('drop', reason, 'warning');
+          }
+          this.finishLocalAttempt(command, 'failed', true);
+        }
+      } finally {
+        this.options.onExecutionSettled?.(command);
       }
     }
   }

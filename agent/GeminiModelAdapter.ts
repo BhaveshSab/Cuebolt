@@ -23,7 +23,7 @@ import {
   uiaIdentity,
 } from '../src/engine/perception';
 import { PersistentHttp2Transport } from './PersistentHttp2Transport';
-import { completeCommandStream, type CommandTiming } from '../src/engine/telemetry';
+import { completeCommandStream, measureElapsed, type CommandTiming } from '../src/engine/telemetry';
 import { abortableDelay, isAbortError } from '../src/engine/async';
 
 const COMMAND_TYPES = new Set<CommandType>([
@@ -243,6 +243,12 @@ export interface GeminiRequestTiming {
   error?: string;
   /** Number of fast retries after the initial HTTP attempt. */
   retryCount?: number;
+  /** HTTP attempts made to the configured primary model (including retries). */
+  primaryAttempts: number;
+  /** No secondary-model fallback is currently configured; never infer one from retries. */
+  fallbackUsed: boolean;
+  fallbackModel: string | null;
+  finalStatus: 'streaming' | 'completed' | 'error' | 'aborted';
   attempts?: GeminiRequestAttempt[];
   /** Trusted per-command parser/dispatch/ack timestamps for this logical stream. */
   commandTimings?: CommandTiming[];
@@ -640,10 +646,10 @@ export class GeminiModelAdapter implements ModelAdapter {
     if (!input.signal.aborted) yield { type: 'done' };
   }
 
-  private systemPrompt(gemini3: boolean): string {
+  private systemPrompt(gemini3: boolean, multiStep = this.options.multiStep === true): string {
     const base = gemini3 ? STRICT_SYSTEM_PROMPT : SYSTEM_PROMPT;
-    if (!this.options.multiStep) return base;
-    return base
+    if (!multiStep) return base;
+    return `${base
       .replace(
         'Select at most ONE next action from the supplied accessibility targets.',
         'Select the complete ordered sequence of next actions from the supplied accessibility targets.',
@@ -653,7 +659,8 @@ export class GeminiModelAdapter implements ModelAdapter {
           ? 'Output one complete JSON object conforming to the request response schema, with no markdown or commentary.'
           : 'Output only complete JSON objects, one per line, with no markdown or commentary.',
         'Output one or more complete JSON objects as NDJSON, exactly one independent object per line, in execution order, with no markdown or commentary. Every object is validated locally before dispatch.',
-      );
+      )}
+MULTI-STEP OUTPUT CONTRACT: Each line is exactly one complete flat JSON command object; never emit an array, nested command list, markdown, or commentary. Preserve the utterance's ordered steps as separate clicks. For example, "five six" means click Five and then click Six; "click one, plus, two, equals" means four separate click objects in that order. Do not collapse multiple requested steps into one click or a wait. Each click must copy the exact id from its target line. If any requested step is ambiguous, unavailable, or unsafe, emit no click for that step and never guess; the trusted host fail-closed validation remains authoritative.`;
   }
 
   private endpoint(): URL {
@@ -817,7 +824,8 @@ export class GeminiModelAdapter implements ModelAdapter {
       temperature: 0.1,
       maxOutputTokens: this.maxOutputTokens,
     };
-    if (gemini3 && !this.options.multiStep) {
+    const multiStep = input.multiStep ?? (this.options.multiStep === true);
+    if (gemini3 && !multiStep) {
       // A single JSON response schema cannot represent an NDJSON sequence.
       // Multi-step mode deliberately omits it and applies the same strict
       // allowlist validation to every closed object in the local parser.
@@ -846,7 +854,7 @@ export class GeminiModelAdapter implements ModelAdapter {
     if (media) parts.push({ inlineData: { mimeType: media.mimeType, data: media.data } });
     const body: Record<string, unknown> = {
       contents: [{ role: 'user', parts }],
-      systemInstruction: { parts: [{ text: this.systemPrompt(gemini3) }] },
+      systemInstruction: { parts: [{ text: this.systemPrompt(gemini3, multiStep) }] },
       generationConfig,
       // Current GenerateContent is stateless and has no server-side conversation
       // store. If an Interactions API endpoint is introduced, explicitly disable
@@ -896,13 +904,28 @@ export class GeminiModelAdapter implements ModelAdapter {
       visionRetry: decision.visionRetry,
       priorityRequested: this.options.priorityPayGo === true,
       retryCount: 0,
+      primaryAttempts: 0,
+      fallbackUsed: false,
+      fallbackModel: null,
+      finalStatus: 'streaming',
       attempts,
       commandTimings,
       serverSideConversationStorage: false,
       streaming: true,
     };
+    let finalStatus: GeminiRequestTiming['finalStatus'] = 'streaming';
     const publish = () => this.options.onTiming?.({
       ...timing,
+      primaryAttempts: attempts.length,
+      fallbackUsed: false,
+      fallbackModel: null,
+      finalStatus: finalStatus !== 'streaming'
+        ? finalStatus
+        : timing.streamCompletedAt !== undefined
+          ? 'completed'
+          : input.signal.aborted
+            ? 'aborted'
+            : timing.error ? 'error' : 'streaming',
       usage: hasLogicalUsage ? { ...logicalUsage } : undefined,
       attempts: attempts.map((attempt) => ({
         ...attempt,
@@ -927,181 +950,202 @@ export class GeminiModelAdapter implements ModelAdapter {
     let commandSequence = 0;
     let finalError: unknown;
     let completed = false;
-    for (let attemptNumber = 1; attemptNumber <= 2 && !input.signal.aborted && !completed; attemptNumber += 1) {
-      const attempt: GeminiRequestAttempt = { attempt: attemptNumber, startedAt: this.now() };
-      attempts.push(attempt);
-      timing.retryCount = attemptNumber - 1;
-      const parser = new CommandStreamParser({ strict: gemini3 });
-      const attemptCommandTimings: CommandTiming[] = [];
-      let attemptUsage: GeminiUsage = {};
-      let usageReported = false;
-      let attemptCompleted = false;
-      let retry = false;
-      let attemptError: unknown;
+    try {
+      for (let attemptNumber = 1; attemptNumber <= 2 && !input.signal.aborted && !completed; attemptNumber += 1) {
+        const attempt: GeminiRequestAttempt = { attempt: attemptNumber, startedAt: this.now() };
+        attempts.push(attempt);
+        timing.retryCount = attemptNumber - 1;
+        const parser = new CommandStreamParser({ strict: gemini3 });
+        const attemptCommandTimings: CommandTiming[] = [];
+        let attemptUsage: GeminiUsage = {};
+        let usageReported = false;
+        let attemptCompleted = false;
+        let retry = false;
+        let attemptError: unknown;
 
-      const reportUsage = () => {
-        if (usageReported || !Object.keys(attemptUsage).length) return;
-        usageReported = true;
-        attempt.usage = { ...attemptUsage };
-        accumulateGeminiUsage(logicalUsage, attemptUsage);
-        hasLogicalUsage = true;
-        // One callback per HTTP attempt lets AgentRuntime accumulate every
-        // request without mistaking the latest request for the session total.
-        this.options.onUsage?.({ ...attemptUsage });
-      };
-      const dispatch = (draft: CommandDraft): ModelEvent => {
-        const parsedAt = this.now();
-        const command = gemini3 ? this.resolveStrictCommand(draft, input, prompt) : draft;
-        const commandTiming: CommandTiming = {
-          streamId: input.streamId ?? requestId,
-          requestId,
-          commandIndex: commandSequence++,
-          multiStep: this.options.multiStep === true || input.multiStep === true,
-          parsedAt,
+        const reportUsage = () => {
+          if (usageReported || !Object.keys(attemptUsage).length) return;
+          usageReported = true;
+          attempt.usage = { ...attemptUsage };
+          accumulateGeminiUsage(logicalUsage, attemptUsage);
+          hasLogicalUsage = true;
+          // One callback per HTTP attempt lets AgentRuntime accumulate every
+          // request without mistaking the latest request for the session total.
+          this.options.onUsage?.({ ...attemptUsage });
         };
-        commandTimings.push(commandTiming);
-        attemptCommandTimings.push(commandTiming);
-        const commandAt = this.now();
-        if (attempt.firstCommandAt === undefined) attempt.firstCommandAt = commandAt;
-        if (timing.firstCommandAt === undefined) {
-          timing.firstCommandAt = commandAt;
-          timing.timeToFirstCommandMs = Math.max(0, commandAt - timing.startedAt);
-        }
-        if (command.type === 'need_vision') timing.needVision = true;
-        publish();
-        return {
-          type: 'command',
-          command: { ...command, route: route as ActionRoute, requestId, origin: 'model', timing: commandTiming },
+        const dispatch = (draft: CommandDraft): ModelEvent => {
+          const parsedAt = this.now();
+          const command = gemini3 ? this.resolveStrictCommand(draft, input, prompt) : draft;
+          const commandIndex = commandSequence++;
+          const commandTiming: CommandTiming = {
+            streamId: input.streamId ?? requestId,
+            requestId,
+            commandIndex,
+            multiStep,
+            parsedAt,
+          };
+          commandTimings.push(commandTiming);
+          attemptCommandTimings.push(commandTiming);
+          const commandAt = this.now();
+          if (attempt.firstCommandAt === undefined) attempt.firstCommandAt = commandAt;
+          if (timing.firstCommandAt === undefined) {
+            timing.firstCommandAt = commandAt;
+            timing.timeToFirstCommandMs = measureElapsed(timing.startedAt, commandAt);
+          }
+          if (command.type === 'need_vision') timing.needVision = true;
+          publish();
+          return {
+            type: 'command',
+            command: {
+              ...command,
+              // Parser ordinals are request-local. Include the trusted request ID
+              // so actionTimings never collapses distinct provider requests.
+              id: `${requestId}-command-${commandIndex + 1}`,
+              route: route as ActionRoute,
+              requestId,
+              origin: 'model',
+              timing: commandTiming,
+            },
+          };
         };
-      };
 
-      try {
-        const response = this.fetchImpl
-          ? await this.fetchImpl(endpoint.toString(), {
-              method: 'POST',
-              headers,
-              body: serializedBody,
-              signal: input.signal,
-            })
-          : await this.http2.request(endpoint, {
-              method: 'POST',
-              headers,
-              body: serializedBody,
-              signal: input.signal,
-            });
-        attempt.httpStatus = response.status;
-        if (!response.ok) {
-          const detail = (await response.text()).slice(0, 500);
-          const error = new Error(`Gemini HTTP ${response.status}: ${detail}`);
-          // Never repeat a stream after an executable object may have escaped.
-          retry = attemptNumber === 1 && commandTimings.length === 0 && isRetryableUnavailable(response.status, detail);
-          if (!retry) throw error;
-          attemptError = error;
-        } else {
-          if (!response.body) throw new Error('Gemini returned no response stream');
-          for await (const event of readSse(response.body)) {
-        if (input.signal.aborted) throw abortError(input.signal);
-          if (event.promptFeedback?.blockReason) throw new Error('Gemini blocked the request');
-            const usage = event.usageMetadata;
-            if (usage) {
-              const converted: GeminiUsage = {
-                thoughtsTokenCountDerived: usage.thoughtsTokenCount === undefined ? null : false,
-                trafficType: usage.trafficType,
-              };
-              const numericFields: Array<[keyof GeminiUsage, unknown]> = [
-                ['promptTokens', usage.promptTokenCount],
-                ['cachedContentTokens', usage.cachedContentTokenCount],
-                ['candidatesTokens', usage.candidatesTokenCount],
-                ['totalTokens', usage.totalTokenCount],
-                ['promptTokenCount', usage.promptTokenCount],
-                ['candidatesTokenCount', usage.candidatesTokenCount],
-                ['totalTokenCount', usage.totalTokenCount],
-              ];
-              for (const [key, value] of numericFields) {
-                if (typeof value === 'number') (converted as Record<string, unknown>)[key] = value;
-              }
-              // Preserve provider-reported zero (and null) without manufacturing a
-              // zero when the provider omitted the field altogether.
-              if (usage.thoughtsTokenCount !== undefined) {
-                converted.thoughtsTokens = usage.thoughtsTokenCount;
-                converted.thoughtsTokenCount = usage.thoughtsTokenCount;
-              }
-              // usageMetadata is a cumulative report for this HTTP attempt. Keep
-              // the latest report and emit it once in finally, not once per SSE event.
-              attemptUsage = converted;
-            }
-            for (const candidate of event.candidates ?? []) {
-              for (const part of candidate.content?.parts ?? []) {
-                if (typeof part.text !== 'string' || part.thought === true) continue;
-                const tokenAt = this.now();
-                if (attempt.firstTokenAt === undefined && part.text.length > 0) {
-                  attempt.firstTokenAt = tokenAt;
-                }
-                if (timing.firstTokenAt === undefined && part.text.length > 0) {
-                  timing.firstTokenAt = tokenAt;
-                  timing.ttftMs = Math.max(0, tokenAt - timing.startedAt);
-                }
-                publish();
-                yield { type: 'delta', commandId: requestId, delta: part.text };
-                // Dispatch each complete object immediately; stream EOF is not a
-                // prerequisite for execution. NDJSON and arbitrary chunk boundaries
-                // use the same bounded JSON parser.
-                for (const command of parser.push(part.text)) yield dispatch(command);
-              }
-            }
-          }
-          if (!input.signal.aborted) {
-            for (const command of parser.flush()) yield dispatch(command);
-            // Only a fully consumed, successfully parsed EOF earns a completion
-            // timestamp. Aborts, malformed SSE/JSON, and early consumer cancellation
-            // must remain distinguishable in acceptance evidence.
-            attemptCompleted = true;
-            attempt.streamCompletedAt = this.now();
-            timing.streamCompletedAt = attempt.streamCompletedAt;
-            timing.streamDurationMs = Math.max(0, attempt.streamCompletedAt - timing.startedAt);
-            completed = true;
-          }
-        }
-      } catch (error) {
-        attemptError = error;
-        if (!retry) {
-          attempt.error = errorMessage(error).slice(0, 500);
-          timing.error = attempt.error;
-        }
-      } finally {
-        reportUsage();
-        if (attemptCompleted && attempt.streamCompletedAt !== undefined) {
-          for (const commandTiming of attemptCommandTimings) {
-            completeCommandStream(commandTiming, attempt.streamCompletedAt);
-          }
-        }
-        publish();
-      }
-
-      if (completed) break;
-      if (input.signal.aborted) {
-        timing.error = timing.error ?? 'Request aborted';
-        throw abortError(input.signal);
-      }
-      if (retry) {
-        attempt.error = errorMessage(attemptError).slice(0, 500);
-        publish();
         try {
-          await abortableDelay(this.retryBackoffMs, input.signal);
+          const response = this.fetchImpl
+            ? await this.fetchImpl(endpoint.toString(), {
+                method: 'POST',
+                headers,
+                body: serializedBody,
+                signal: input.signal,
+              })
+            : await this.http2.request(endpoint, {
+                method: 'POST',
+                headers,
+                body: serializedBody,
+                signal: input.signal,
+              });
+          attempt.httpStatus = response.status;
+          if (!response.ok) {
+            const detail = (await response.text()).slice(0, 500);
+            const error = new Error(`Gemini HTTP ${response.status}: ${detail}`);
+            // Never repeat a stream after an executable object may have escaped.
+            retry = attemptNumber === 1 && commandTimings.length === 0 && isRetryableUnavailable(response.status, detail);
+            if (!retry) throw error;
+            attemptError = error;
+          } else {
+            if (!response.body) throw new Error('Gemini returned no response stream');
+            for await (const event of readSse(response.body)) {
+          if (input.signal.aborted) throw abortError(input.signal);
+            if (event.promptFeedback?.blockReason) throw new Error('Gemini blocked the request');
+              const usage = event.usageMetadata;
+              if (usage) {
+                const converted: GeminiUsage = {
+                  thoughtsTokenCountDerived: usage.thoughtsTokenCount === undefined ? null : false,
+                  trafficType: usage.trafficType,
+                };
+                const numericFields: Array<[keyof GeminiUsage, unknown]> = [
+                  ['promptTokens', usage.promptTokenCount],
+                  ['cachedContentTokens', usage.cachedContentTokenCount],
+                  ['candidatesTokens', usage.candidatesTokenCount],
+                  ['totalTokens', usage.totalTokenCount],
+                  ['promptTokenCount', usage.promptTokenCount],
+                  ['candidatesTokenCount', usage.candidatesTokenCount],
+                  ['totalTokenCount', usage.totalTokenCount],
+                ];
+                for (const [key, value] of numericFields) {
+                  if (typeof value === 'number') (converted as Record<string, unknown>)[key] = value;
+                }
+                // Preserve provider-reported zero (and null) without manufacturing a
+                // zero when the provider omitted the field altogether.
+                if (usage.thoughtsTokenCount !== undefined) {
+                  converted.thoughtsTokens = usage.thoughtsTokenCount;
+                  converted.thoughtsTokenCount = usage.thoughtsTokenCount;
+                }
+                // usageMetadata is a cumulative report for this HTTP attempt. Keep
+                // the latest report and emit it once in finally, not once per SSE event.
+                attemptUsage = converted;
+              }
+              for (const candidate of event.candidates ?? []) {
+                for (const part of candidate.content?.parts ?? []) {
+                  if (typeof part.text !== 'string' || part.thought === true) continue;
+                  const tokenAt = this.now();
+                  if (attempt.firstTokenAt === undefined && part.text.length > 0) {
+                    attempt.firstTokenAt = tokenAt;
+                  }
+                  if (timing.firstTokenAt === undefined && part.text.length > 0) {
+                    timing.firstTokenAt = tokenAt;
+                    timing.ttftMs = measureElapsed(timing.startedAt, tokenAt);
+                  }
+                  publish();
+                  yield { type: 'delta', commandId: requestId, delta: part.text };
+                  // Dispatch each complete object immediately; stream EOF is not a
+                  // prerequisite for execution. NDJSON and arbitrary chunk boundaries
+                  // use the same bounded JSON parser.
+                  for (const command of parser.push(part.text)) yield dispatch(command);
+                }
+              }
+            }
+            if (!input.signal.aborted) {
+              for (const command of parser.flush()) yield dispatch(command);
+              // Only a fully consumed, successfully parsed EOF earns a completion
+              // timestamp. Aborts, malformed SSE/JSON, and early consumer cancellation
+              // must remain distinguishable in acceptance evidence.
+              attemptCompleted = true;
+              attempt.streamCompletedAt = this.now();
+              timing.streamCompletedAt = attempt.streamCompletedAt;
+              timing.streamDurationMs = measureElapsed(timing.startedAt, attempt.streamCompletedAt);
+              completed = true;
+            }
+          }
         } catch (error) {
-          if (isAbortError(error) || input.signal.aborted) break;
-          throw error;
+          attemptError = error;
+          if (!retry) {
+            attempt.error = errorMessage(error).slice(0, 500);
+            timing.error = attempt.error;
+          }
+        } finally {
+          reportUsage();
+          if (attemptCompleted && attempt.streamCompletedAt !== undefined) {
+            for (const commandTiming of attemptCommandTimings) {
+              completeCommandStream(commandTiming, attempt.streamCompletedAt);
+            }
+          }
+          publish();
         }
-        continue;
+
+        if (completed) break;
+        if (input.signal.aborted) {
+          timing.error = timing.error ?? 'Request aborted';
+          throw abortError(input.signal);
+        }
+        if (retry) {
+          attempt.error = errorMessage(attemptError).slice(0, 500);
+          publish();
+          try {
+            await abortableDelay(this.retryBackoffMs, input.signal);
+          } catch (error) {
+            if (isAbortError(error) || input.signal.aborted) break;
+            throw error;
+          }
+          continue;
+        }
+        if (attemptError) {
+          finalError = attemptError;
+          timing.error = errorMessage(attemptError).slice(0, 500);
+          publish();
+          break;
+        }
       }
-      if (attemptError) {
-        finalError = attemptError;
-        timing.error = errorMessage(attemptError).slice(0, 500);
-        publish();
-        break;
-      }
+      if (finalError) throw finalError;
+    } finally {
+      // Generator.return() also runs this path. Early consumer cancellation and
+      // abort-during-backoff must never remain falsely labeled as streaming.
+      finalStatus = completed
+        ? 'completed'
+        : input.signal.aborted
+          ? 'aborted'
+          : finalError || timing.error ? 'error' : 'aborted';
+      publish();
     }
-    if (finalError) throw finalError;
   }
 }
 

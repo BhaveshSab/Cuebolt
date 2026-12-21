@@ -22,12 +22,16 @@ function tokens(run) {
 export function summarize(runs) {
   const values = runs.map((run) => finite(run.firstActionMs)).filter((value) => value !== null).sort((a, b) => a - b);
   const totalTokens = runs.reduce((sum, run) => sum + (tokens(run) ?? 0), 0);
+  const p95Ms = percentile(values, 95);
+  const latencyGatePassed = runs.length === 0 ? null :
+    values.length !== runs.length ? false : p95Ms !== null && p95Ms < 1000;
   return {
     trials: runs.length,
     validLatencySamples: values.length,
     meanMs: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
     medianMs: percentile(values, 50),
-    p95Ms: percentile(values, 95),
+    p95Ms,
+    latencyGatePassed,
     under1sPassRate: runs.length ? values.filter((value) => value < 1000).length / runs.length : null,
     totalTokens,
     usageComplete: runs.length > 0 && runs.every((run) => tokens(run) !== null),
@@ -57,6 +61,12 @@ function ms(value) {
 
 function percent(value) {
   return value === null || value === undefined ? '—' : `${number(value * 100)}%`;
+}
+
+function latencyGateText(summary) {
+  if (summary.latencyGatePassed === null) return 'UNKNOWN (no trials)';
+  if (summary.latencyGatePassed) return 'PASS';
+  return `FAIL (${summary.validLatencySamples}/${summary.trials} samples; p95 ${ms(summary.p95Ms)})`;
 }
 
 function savingText(value) {
@@ -142,6 +152,7 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     `| Mean first-action latency | ${ms(sequentialSummary.meanMs)} | ${ms(concurrentSummary.meanMs)} | ${savingText(savings.mean)} |`,
     `| Median (p50) first-action latency | ${ms(sequentialSummary.medianMs)} | ${ms(concurrentSummary.medianMs)} | ${savingText(savings.median)} |`,
     `| p95 first-action latency | ${ms(sequentialSummary.p95Ms)} | ${ms(concurrentSummary.p95Ms)} | ${savingText(savings.p95)} |`,
+    `| p95 <1,000 ms gate (complete coverage) | ${latencyGateText(sequentialSummary)} | ${latencyGateText(concurrentSummary)} | task success separate |`,
     `| <1 s pass rate | ${percent(sequentialSummary.under1sPassRate)} | ${percent(concurrentSummary.under1sPassRate)} | ${passRateDelta === null ? '—' : `${number(passRateDelta)} percentage points`} |`,
     `| Planned acknowledgement gate | ${sequentialSummary.acknowledgedStepsCompleteTrials}/${sequentialSummary.trials} | ${concurrentSummary.acknowledgedStepsCompleteTrials}/${concurrentSummary.trials} | acknowledgements only |`,
     `| Task outcome | ${sequentialSummary.taskCompleteTrials} verified / ${sequentialSummary.outcomeUnverifiedTrials} unverified | ${concurrentSummary.taskCompleteTrials} verified / ${concurrentSummary.outcomeUnverifiedTrials} unverified | not inferred from clicks |`,
@@ -185,6 +196,7 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     usageDelta: { sequentialMinusConcurrentTokens: tokenDelta, exact: usageDeltaExact },
     percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]',
     latencyDefinition: 'final intent timestamp to first successful native executor acknowledgement; not verified task success',
+    latencyGateDefinition: 'null only for zero trials; false when any trial lacks a finite nonnegative first-action sample or nearest-rank p95 >= 1,000 ms; true only with complete coverage and p95 < 1,000 ms; independent of task success',
     warnings,
   };
   return { markdown, comparison };

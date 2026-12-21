@@ -41,12 +41,28 @@ function targetUnder1000Ms(summary) {
   return targetBelow(summary, 1000);
 }
 
+const nativeTimingFields = [
+  'queueDurationMs', 'approvalMs', 'hostPreNativeMs',
+  'nativeSnapshotMs', 'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs',
+  'nativeRoundTripMs', 'nativeRoundTripResidualMs', 'hostResponseToAckMs', 'executorDurationMs',
+];
+
 function diagnosticRoute(timing) {
   const route = typeof timing.route === 'string' ? timing.route.toLowerCase() : '';
   if (route === 'fast-path') return 'fastPath';
   if (route === 'text' || route === 'uia-text') return 'geminiText';
   if (route === 'vision') return 'geminiVision';
   return 'unknown';
+}
+
+function summarizeNativePhases(timings) {
+  const result = {};
+  for (const field of nativeTimingFields) {
+    const values = timings.map((timing) => timing[field])
+      .filter((value) => Number.isFinite(value) && value >= 0);
+    result[field] = summarize(values);
+  }
+  return result;
 }
 
 function summarizeActionRoutes(timings) {
@@ -104,19 +120,28 @@ for (const name of entries) {
   let fileClicks = 0;
   for (const timing of actionTimings) {
     if (!timing || timing.ok !== true || timing.type !== 'click') continue;
-    const value = Number(timing.finalIntentToActionMs);
-    if (!Number.isFinite(value) || value < 0) {
+    const value = timing.finalIntentToActionMs;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
       invalidTimingCount += 1;
       continue;
     }
+    const rawLatest = timing.latestStimulusToActionMs;
+    const latest = typeof rawLatest === 'number' && Number.isFinite(rawLatest) && rawLatest >= 0
+      ? rawLatest
+      : null;
+    if (rawLatest !== undefined && latest === null) invalidTimingCount += 1;
     fileClicks += 1;
     const key = `${timing.commandId ?? ''}:${timing.intentAt ?? ''}:${timing.actionAt ?? ''}`;
     if (!timings.has(key)) {
-      timings.set(key, {
+      const sampled = {
         final: value,
-        latest: Number(timing.latestStimulusToActionMs),
+        latest,
         route: typeof timing.route === 'string' ? timing.route : '',
-      });
+      };
+      for (const field of nativeTimingFields) {
+        if (Number.isFinite(timing[field]) && timing[field] >= 0) sampled[field] = timing[field];
+      }
+      timings.set(key, sampled);
     }
   }
   perFile.push({
@@ -163,6 +188,7 @@ const result = {
     latestStimulusToAction: summarize(latestValues),
     note: 'Secondary context only. Fast-path samples can mask Gemini p95; use concurrentSuccessfulClicksByRoute for the gate.',
   },
+  nativePhaseAttribution: summarizeNativePhases(uniqueTimings),
   perFile,
   notes: [
     'Only ok=true click executor acknowledgements are aggregated; rejected/failed actions are not latent successes.',
@@ -172,6 +198,10 @@ const result = {
     'Action timings are deduplicated by commandId + intentAt + actionAt across repeated exports.',
     'Frame transport samples are reported per file because cumulative exports cannot be pooled without double-counting.',
     'Input acknowledgement is not task success. Merge manual task-outcome and wrong-click labels before acceptance.',
+    'nativePhaseAttribution counts show phase coverage. Missing/negative intervals are unknown, not zero; helper snapshot/validation/SendInput/total are Stopwatch measurements, while host phases use host timestamps or a monotonic round trip.',
+    'nativeRoundTripResidualMs = monotonic host round trip − helper totalMs. It approximately includes IPC, JSON serialization/write, and scheduling; it is not pure network time. hostPreNativeMs includes validation/approval/target resolution, and approvalMs is a subset rather than an additional term.',
+    'ackSentAt is helper-reported immediately before WriteAsync in the current source (older helpers may report SendInput completion); it is not proof of flush or host receipt. Use nativeCallReturnAt and executorAckAt for those distinct host boundaries.',
+    'Phase attribution localizes fresh measurements only; it does not prove the cause of historical latency or justify removing safety fences.',
     'This summarizes concurrent evidence only; it does not supply the required same-model sequential baseline.',
     'Dry-run and unknown-mode files are always excluded and must never be used to claim real latency.',
     'Review invalidJsonFiles; empty or malformed JSON files are excluded and must be resolved before acceptance.',

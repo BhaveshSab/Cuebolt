@@ -7,6 +7,7 @@ import {
   uiaIdentity,
 } from '../src/engine/perception';
 import type { CommandDraft, LocalCommandRouter as LocalRouterContract, ModelInput, UiElement } from '../src/engine/types';
+import { measureElapsed } from '../src/engine/telemetry';
 
 export interface LocalRouteDiagnostic {
   route: 'fast-path';
@@ -18,7 +19,10 @@ export interface LocalRouteDiagnostic {
   confidence?: number;
   margin?: number;
   candidateCount: number;
-  durationMs: number;
+  durationMs?: number;
+  frameId: number;
+  uiVersion: number;
+  semanticHash: string;
 }
 
 interface CachedCandidates {
@@ -43,6 +47,8 @@ export class LocalCommandRouter implements LocalRouterContract {
   private readonly now: () => number;
   private readonly onDiagnostic?: (diagnostic: LocalRouteDiagnostic) => void;
   private cache: CachedCandidates | null = null;
+  private lastResolutionKey: string | null = null;
+  private commandSequence = 0;
 
   constructor(options: LocalCommandRouterOptions) {
     this.allowedTargets = options.allowedTargets === null
@@ -64,6 +70,11 @@ export class LocalCommandRouter implements LocalRouterContract {
 
   resolve(input: ModelInput): CommandDraft | null {
     const started = this.now();
+    // infer() may re-check around its rate-limit await. Do not repeat or emit a
+    // second diagnostic for the same finalized intent and exact UI snapshot.
+    const resolutionKey = `${input.intent.revision}:${normalizeText(input.intent.text)}:${input.frame.uiVersion}:${input.frame.semanticHash}`;
+    if (this.lastResolutionKey === resolutionKey) return null;
+    this.lastResolutionKey = resolutionKey;
     const direct = directActionTarget(input.intent.text);
     if (!direct) {
       this.record(input, 'not-direct', 0, started);
@@ -98,7 +109,7 @@ export class LocalCommandRouter implements LocalRouterContract {
 
     const element = best.element;
     const command: CommandDraft = {
-      id: `local-${input.intent.revision}-${element.id}`,
+      id: `local-${input.intent.revision}-${++this.commandSequence}-${element.id}`,
       type: 'click',
       target: element.id,
       label: element.label.slice(0, 160),
@@ -131,7 +142,10 @@ export class LocalCommandRouter implements LocalRouterContract {
       confidence,
       margin,
       candidateCount,
-      durationMs: Math.max(0, this.now() - started),
+      durationMs: measureElapsed(started, this.now()),
+      frameId: input.frame.frameId,
+      uiVersion: input.frame.uiVersion,
+      semanticHash: input.frame.semanticHash,
     });
   }
 }

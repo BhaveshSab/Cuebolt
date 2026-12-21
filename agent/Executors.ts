@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { delay } from '../src/engine/async';
+import { delay, monotonicNow } from '../src/engine/async';
 import type { Command, Executor, ScreenFrame, ScreenScene, UiElement } from '../src/engine/types';
 import { normalizedMetadata, uiaIdentity } from '../src/engine/perception';
 
@@ -40,6 +40,8 @@ export type NativeFence = (command: Command, frame: ScreenFrame) => void;
 export interface WindowsNativeExecutorOptions {
   /** Diagnostics-only full tree; the exact allowlist remains mandatory. */
   fullUiaTree?: boolean;
+  /** Test/diagnostic clock seam; production defaults to the shared monotonic clock. */
+  monotonicNow?: () => number;
 }
 
 interface PendingRequest {
@@ -55,6 +57,13 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
   private pending = new Map<string, PendingRequest>();
   private inputBuffer = '';
   private failure: Error | null = null;
+  private activeNativeClicks = 0;
+  private readonly monotonicClock: () => number;
+
+  /** True while a click request is between the host fence and native response. */
+  get nativeInputInFlight(): boolean {
+    return this.activeNativeClicks > 0;
+  }
 
   constructor(
     private readonly executablePath: string,
@@ -69,6 +78,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     if (!allowedTargets.length || allowedTargets.length > 64 || allowedTargets.some((target) => !target || target.length > 128)) {
       throw new Error('Native allowlist must contain 1–64 targets of at most 128 characters');
     }
+    this.monotonicClock = options.monotonicNow ?? monotonicNow;
   }
 
   private ensureChild(): ChildProcessWithoutNullStreams {
@@ -190,16 +200,19 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
         centerX: optionalFinite(element.centerX),
         centerY: optionalFinite(element.centerY),
       };
-    }).filter((element: UiElement) => element.id && element.rect.width > 0 && element.rect.height > 0);
+    }).filter((element: UiElement) => element.id &&
+      Number.isFinite(element.rect.x) && Number.isFinite(element.rect.y) &&
+      Number.isFinite(element.rect.width) && Number.isFinite(element.rect.height) &&
+      element.rect.width > 0 && element.rect.height > 0);
     return {
       semanticHash: response.semanticHash,
       // Preserve the helper's capture clock when supplied; host receipt time is
       // only a fallback for older helpers, not a substitute for capture time.
-      capturedAt: optionalFinite(response.capturedAt) ?? Date.now(),
+      capturedAt: nativeCapturedAt(response.capturedAt),
       foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
       truncated: response.truncated,
       fullUiaTree: response.fullUiaTree === true,
-      visitedCount: optionalFinite(response.visitedCount),
+      visitedCount: optionalNonnegativeFinite(response.visitedCount),
       scene: {
         name: 'windows-live',
         title: String(response.foregroundWindow ?? 'Windows foreground window').slice(0, 512),
@@ -217,7 +230,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
   }
 
   async capture(): Promise<NativeCapture> {
-    const startedAt = Date.now();
+    const startedAt = this.monotonicClock();
     const response = await this.request<any>('capture', {}, 15_000);
     if (response.mimeType !== 'image/jpeg' || typeof response.jpegBase64 !== 'string' || response.jpegBase64.length > 12_000_000) {
       throw new Error('Native capture returned an invalid JPEG payload');
@@ -235,10 +248,10 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       jpeg: new Uint8Array(jpeg),
       width,
       height,
-      capturedAt: optionalFinite(response.capturedAt) ?? Date.now(),
+      capturedAt: nativeCapturedAt(response.capturedAt),
       foregroundHwnd: typeof response.foregroundHwnd === 'string' ? response.foregroundHwnd : undefined,
       foregroundWindow: typeof response.foregroundWindow === 'string' ? response.foregroundWindow.slice(0, 512) : undefined,
-      captureMs: Math.max(0, Date.now() - startedAt),
+      captureMs: validElapsed(this.monotonicClock() - startedAt, 'capture'),
     };
   }
 
@@ -263,6 +276,9 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
   }
 
   async execute(command: Command, frame: ScreenFrame): Promise<void> {
+    if (command.timing && command.timing.executorReceivedAt === undefined) {
+      command.timing.executorReceivedAt = Date.now();
+    }
     // Execution is a public executor boundary too; do not rely solely on the
     // engine having called validate() before queueing this command.
     if (!this.validate(command, frame)) {
@@ -281,12 +297,13 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     if (command.type !== 'click' || command.xy) throw new Error('Only allowlisted id-based click, wait, and screenshot commands are enabled');
 
     this.assertCurrent(command, frame);
-    const approvalStartedAt = Date.now();
+    const approvalStartedAt = this.monotonicClock();
     if (this.requireApproval && !(await this.approvalHandler(command))) {
       this.onAction(command, false, 'Rejected by operator');
       throw new Error('Action rejected by operator');
     }
-    if (command.timing) command.timing.approvalMs = Math.max(0, Date.now() - approvalStartedAt);
+    const approvalMs = validElapsed(this.monotonicClock() - approvalStartedAt, 'approval');
+    if (command.timing) command.timing.approvalMs = approvalMs;
     // Approval is an await: re-fence the latest intent and UI before requesting input.
     this.assertCurrent(command, frame);
     const target = this.resolveTarget(command, frame);
@@ -294,30 +311,52 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       throw new Error('Compact target no longer resolves to the exact allowlisted UIA identity');
     }
     const nativeStartedAt = Date.now();
-    const response = await this.request<any>('click', {
-      // The model only ever sees the compact id. The trusted host maps it back
-      // to the original UIA identity immediately before the native request.
-      targetId: uiaIdentity(target),
-      compactId: target.compactId !== undefined
-        ? String(target.compactId)
-        : (target.id === uiaIdentity(target) ? undefined : target.id),
-      expectedHash: command.semanticHash,
-      fullUia: this.options.fullUiaTree === true,
-    }, 10_000);
-    if (command.timing) {
-      command.timing.nativeSnapshotMs = optionalFinite(response.snapshotMs);
-      command.timing.nativeValidationMs = optionalFinite(response.validationMs);
-      command.timing.nativeSendInputMs = optionalFinite(response.sendInputMs);
-      command.timing.nativeTotalMs = optionalFinite(response.totalMs) ?? Math.max(0, Date.now() - nativeStartedAt);
+    const nativeStartedMonotonic = this.monotonicClock();
+    if (command.timing) command.timing.nativeCallStartAt = nativeStartedAt;
+    this.activeNativeClicks += 1;
+    try {
+      const response = await this.request<any>('click', {
+        // The model only ever sees the compact id. The trusted host maps it back
+        // to the original UIA identity immediately before the native request.
+        targetId: uiaIdentity(target),
+        compactId: target.compactId !== undefined
+          ? String(target.compactId)
+          : (target.id === uiaIdentity(target) ? undefined : target.id),
+        expectedHash: command.semanticHash,
+        fullUia: this.options.fullUiaTree === true,
+      }, 10_000);
+      const nativeReturnedAt = Date.now();
+      const nativeReturnedMonotonic = this.monotonicClock();
+      if (command.timing) {
+        command.timing.nativeCallReturnAt = nativeReturnedAt;
+        // Current helpers timestamp immediately before WriteAsync; older helpers
+        // may instead provide acknowledgedAt just after SendInput. Preserve the
+        // helper-reported diagnostic, but never treat it as flush/host receipt.
+        command.timing.ackSentAt = response.ackSentAt !== undefined
+          ? optionalNonnegativeFinite(response.ackSentAt)
+          : optionalNonnegativeFinite(response.acknowledgedAt);
+        command.timing.nativeSnapshotMs = optionalNonnegativeFinite(response.snapshotMs);
+        command.timing.nativeValidationMs = optionalNonnegativeFinite(response.validationMs);
+        command.timing.nativeSendInputMs = optionalNonnegativeFinite(response.sendInputMs);
+        // Do not disguise host IPC time as a helper Stopwatch measurement when
+        // an older helper omits totalMs. The round-trip derivation is separate.
+        command.timing.nativeTotalMs = optionalNonnegativeFinite(response.totalMs);
+        const roundTripMs = nativeReturnedMonotonic - nativeStartedMonotonic;
+        command.timing.nativeRoundTripMs = Number.isFinite(roundTripMs) && roundTripMs >= 0
+          ? roundTripMs
+          : undefined;
+      }
+      // The helper independently takes a fresh snapshot, checks the same hash and
+      // foreground window, hit-tests the target, and fences again before SendInput.
+      // `ok` only means the JSON request succeeded; input acknowledgement must be
+      // explicit. There is no acknowledgement polling or sleep in this path.
+      if (response.acknowledged !== true) {
+        throw new Error('Native click response omitted explicit input acknowledgement');
+      }
+      this.onAction(command, true, `Native input acknowledged at ${response.x},${response.y}; application result not yet verified`);
+    } finally {
+      this.activeNativeClicks -= 1;
     }
-    // The helper independently takes a fresh snapshot, checks the same hash and
-    // foreground window, hit-tests the target, and fences again before SendInput.
-    // `ok` only means the JSON request succeeded; input acknowledgement must be
-    // explicit. There is no acknowledgement polling or sleep in this path.
-    if (response.acknowledged !== true) {
-      throw new Error('Native click response omitted explicit input acknowledgement');
-    }
-    this.onAction(command, true, `Native input acknowledged at ${response.x},${response.y}; application result not yet verified`);
   }
 
   close(): void {
@@ -393,11 +432,28 @@ function normalizeKind(kind: unknown, controlType: unknown): UiElement['kind'] {
 }
 
 function optionalFinite(value: unknown): number | undefined {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function optionalNonnegativeFinite(value: unknown): number | undefined {
+  const parsed = optionalFinite(value);
+  return parsed !== undefined && parsed >= 0 ? parsed : undefined;
+}
+
+function validElapsed(value: number, phase: string): number {
+  if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid monotonic ${phase} duration`);
+  return value;
+}
+
+function nativeCapturedAt(value: unknown): number {
+  // Only an omitted legacy field may use host receipt as a fallback. An
+  // explicitly malformed timestamp is invalid evidence, not a fresh measurement.
+  if (value === undefined) return Date.now();
+  const parsed = optionalNonnegativeFinite(value);
+  if (parsed === undefined) throw new Error('Native response returned invalid capturedAt');
+  return parsed;
 }
 
 function finite(value: unknown): number {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return typeof value === 'number' && Number.isFinite(value) ? value : Number.NaN;
 }

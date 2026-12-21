@@ -275,6 +275,7 @@ test('early Gemini stream termination cancels the body and is not recorded as su
   assert.equal(timings.at(-1).streamCompletedAt, undefined);
   assert.equal(timings.at(-1).streamDurationMs, undefined);
   assert.equal(timings.at(-1).error, undefined);
+  assert.equal(timings.at(-1).finalStatus, 'aborted');
   adapter.close();
 });
 

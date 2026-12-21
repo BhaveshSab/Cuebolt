@@ -91,6 +91,24 @@ test('interim prewarm prepares candidates without emitting an action and preserv
   assert.equal(diagnostics.at(-1)?.uiaId, 'second-action');
 });
 
+test('route diagnostics deduplicate identical intent/UI checks but rearm on a UI change', () => {
+  const diagnostics: LocalRouteDiagnostic[] = [];
+  const router = new LocalCommandRouter({ allowedTargets: ['save-action'], onDiagnostic: (value) => diagnostics.push(value) });
+  const elements = [element(1, 'save-action', 'Save')];
+  const first = input(elements, 'Click Save', true, 1);
+  assert.equal(router.resolve(first)?.target, '1');
+  assert.equal(router.resolve(input(elements, 'Click Save', true, 1)), null);
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].uiVersion, 1);
+  assert.equal(diagnostics[0].semanticHash, 'hash-1');
+  const changed = input(elements, 'Click Save', true, 1);
+  changed.frame.frameId = 2;
+  changed.frame.uiVersion = 2;
+  changed.frame.semanticHash = 'hash-2';
+  assert.equal(router.resolve(changed)?.target, '1');
+  assert.equal(diagnostics.length, 2);
+});
+
 test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemini', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'cuebolt-route-summary-'));
   try {

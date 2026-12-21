@@ -15,6 +15,14 @@ export interface CommandTiming {
   dispatchedAt?: number;
   /** Actual executor invocation, after any queue wait; distinct from queue handoff. */
   executorStartedAt?: number;
+  /** Entry to the trusted executor, before its own validation/approval work. */
+  executorReceivedAt?: number;
+  /** Host immediately before writing the native click request. */
+  nativeCallStartAt?: number;
+  /** Host immediately after receiving the native click response. */
+  nativeCallReturnAt?: number;
+  /** Helper-reported pre-WriteAsync timestamp; legacy helpers may mean post-SendInput. Not flush/host receipt. */
+  ackSentAt?: number;
   executorAckAt?: number;
   streamCompletedAt?: number;
   /** streamCompletedAt - dispatchedAt; negative means dispatch happened after EOF. */
@@ -25,12 +33,40 @@ export interface CommandTiming {
   nativeSnapshotMs?: number;
   nativeValidationMs?: number;
   nativeSendInputMs?: number;
+  /** Helper-measured Click() duration; absent when an older helper omits it. */
   nativeTotalMs?: number;
+  /** Monotonic host request/response round trip; wall timestamps are for correlation. */
+  nativeRoundTripMs?: number;
   invalidatedAt?: number;
   invalidationReason?: string;
 }
 
 export type CommandTimingPhase = 'parsed' | 'queued' | 'dispatched' | 'executorStarted' | 'executorAck' | 'streamCompleted' | 'dropped';
+
+/** Finite, ordered elapsed time; invalid clock evidence stays unknown. */
+export function measureElapsed(start: number | undefined, end: number | undefined): number | undefined {
+  if (start === undefined || end === undefined || !Number.isFinite(start) || !Number.isFinite(end)) return undefined;
+  const delta = end - start;
+  return Number.isFinite(delta) && delta >= 0 ? delta : undefined;
+}
+
+/** Shared acknowledgement-boundary metrics; invalid clock evidence stays unknown. */
+function measuredLatency(start: number, end: number): number | undefined {
+  const delta = measureElapsed(start, end);
+  return delta === undefined ? undefined : Math.round(delta);
+}
+
+export function measureFinalIntentToAction(command: Pick<Command, 'intentAt'>, acknowledgedAt: number): number | undefined {
+  return measuredLatency(command.intentAt, acknowledgedAt);
+}
+
+export function measureLatestStimulusToAction(
+  command: Pick<Command, 'intentAt' | 'frameAt'>,
+  acknowledgedAt: number,
+): number | undefined {
+  const latestStimulus = Math.max(command.intentAt, command.frameAt);
+  return measuredLatency(latestStimulus, acknowledgedAt);
+}
 
 export function commandTimingKey(timing: CommandTiming): string {
   return `${timing.requestId ?? timing.streamId}:${timing.commandIndex}`;
@@ -54,7 +90,7 @@ export function markCommandExecutorStarted(command: Command, at: number): void {
   if (!timing || timing.executorStartedAt !== undefined) return;
   timing.executorStartedAt = at;
   if (timing.dispatchedAt !== undefined) {
-    timing.queueDurationMs = Math.max(0, at - timing.dispatchedAt);
+    timing.queueDurationMs = measureElapsed(timing.dispatchedAt, at);
   }
 }
 
@@ -64,8 +100,41 @@ export function markCommandExecutorAck(command: Command, at: number): void {
   if (timing.executorAckAt === undefined) timing.executorAckAt = at;
   const startedAt = timing.executorStartedAt ?? timing.dispatchedAt;
   if (startedAt !== undefined) {
-    timing.executorDurationMs = Math.max(0, timing.executorAckAt - startedAt);
+    timing.executorDurationMs = measureElapsed(startedAt, timing.executorAckAt);
   }
+}
+
+export interface NativePhaseAttribution {
+  /** Executor entry → native request start; includes validation/approval/target resolution. */
+  hostPreNativeMs?: number;
+  /** Native response receipt → explicit host executor acknowledgement callback. */
+  hostResponseToAckMs?: number;
+  /**
+   * Host round trip − helper Stopwatch total. This is only an approximate
+   * IPC/serialization/write/scheduling residual, never a pure network metric.
+   */
+  nativeRoundTripResidualMs?: number;
+}
+
+/** Derived diagnostics stay unknown when a phase is absent or clocks disagree. */
+export function measureNativePhaseAttribution(command: Pick<Command, 'timing'>): NativePhaseAttribution {
+  const timing = command.timing;
+  const elapsed = (start: number | undefined, end: number | undefined): number | undefined =>
+    start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) && end >= start
+      ? end - start
+      : undefined;
+  const roundTrip = timing?.nativeRoundTripMs;
+  const helperTotal = timing?.nativeTotalMs;
+  const residual = roundTrip !== undefined && helperTotal !== undefined &&
+    Number.isFinite(roundTrip) && Number.isFinite(helperTotal) &&
+    roundTrip >= 0 && helperTotal >= 0 && roundTrip >= helperTotal
+    ? roundTrip - helperTotal
+    : undefined;
+  return {
+    hostPreNativeMs: elapsed(timing?.executorReceivedAt, timing?.nativeCallStartAt),
+    hostResponseToAckMs: elapsed(timing?.nativeCallReturnAt, timing?.executorAckAt),
+    nativeRoundTripResidualMs: residual,
+  };
 }
 
 export function completeCommandStream(timing: CommandTiming, streamCompletedAt: number): void {
@@ -79,7 +148,8 @@ export function updateDeltaBeforeStreamEnd(timing: CommandTiming): void {
     timing.deltaBeforeStreamEndMs = undefined;
     return;
   }
-  timing.deltaBeforeStreamEndMs = timing.streamCompletedAt - timing.dispatchedAt;
+  const delta = timing.streamCompletedAt - timing.dispatchedAt;
+  timing.deltaBeforeStreamEndMs = Number.isFinite(delta) ? delta : undefined;
 }
 
 /**
@@ -94,13 +164,20 @@ export function mergeCommandTiming(previous: CommandTiming | undefined, next: Co
       if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;
     }
   }
-  merged.queueDurationMs = merged.dispatchedAt !== undefined && merged.executorStartedAt !== undefined
-    ? Math.max(0, merged.executorStartedAt - merged.dispatchedAt)
-    : undefined;
+  merged.queueDurationMs = measureElapsed(merged.dispatchedAt, merged.executorStartedAt);
+  // Never substitute wall-clock timestamps for the executor's monotonic
+  // duration. An older/incomplete snapshot leaves this measurement unknown;
+  // a later real monotonic observation can still fill the missing field.
+  if (merged.nativeRoundTripMs !== undefined &&
+      (!Number.isFinite(merged.nativeRoundTripMs) || merged.nativeRoundTripMs < 0)) {
+    merged.nativeRoundTripMs = undefined;
+  }
+  if (merged.nativeRoundTripMs === undefined && next.nativeRoundTripMs !== undefined &&
+      Number.isFinite(next.nativeRoundTripMs) && next.nativeRoundTripMs >= 0) {
+    merged.nativeRoundTripMs = next.nativeRoundTripMs;
+  }
   const executorStartedAt = merged.executorStartedAt ?? merged.dispatchedAt;
-  merged.executorDurationMs = merged.executorAckAt !== undefined && executorStartedAt !== undefined
-    ? Math.max(0, merged.executorAckAt - executorStartedAt)
-    : undefined;
+  merged.executorDurationMs = measureElapsed(executorStartedAt, merged.executorAckAt);
   updateDeltaBeforeStreamEnd(merged);
   return merged;
 }
@@ -162,11 +239,9 @@ export function mergeRequestTiming<T extends RequestTimingLike>(previous: T | un
         .sort((left, right) => left.attempt - right.attempt) as T['attempts'];
     }
   }
-  const duration = (start: number | undefined, end: number | undefined) =>
-    start === undefined || end === undefined ? undefined : Math.max(0, end - start);
-  merged.ttftMs = duration(merged.startedAt, merged.firstTokenAt);
-  merged.timeToFirstCommandMs = duration(merged.startedAt, merged.firstCommandAt);
-  merged.streamDurationMs = duration(merged.startedAt, merged.streamCompletedAt);
+  merged.ttftMs = measureElapsed(merged.startedAt, merged.firstTokenAt);
+  merged.timeToFirstCommandMs = measureElapsed(merged.startedAt, merged.firstCommandAt);
+  merged.streamDurationMs = measureElapsed(merged.startedAt, merged.streamCompletedAt);
   return merged;
 }
 

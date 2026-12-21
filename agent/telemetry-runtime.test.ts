@@ -26,7 +26,11 @@ test('runtime accumulates usage and exports retry/command/executor timing by req
     id: 'gemini-1', type: 'click', target: '1', label: 'One', frameSensitive: true,
     frameId: 1, uiVersion: 1, semanticHash: 'a'.repeat(64), intentRevision: 1,
     intentAt: 100, frameAt: 100, completedAt: 110, requestId: 'request-A', origin: 'model', route: 'text',
-    timing: { streamId: 'stream-A', requestId: 'request-A', commandIndex: 0, multiStep: true, parsedAt: 110, dispatchedAt: 111 },
+    timing: {
+      streamId: 'stream-A', requestId: 'request-A', commandIndex: 0, multiStep: true, parsedAt: 110, dispatchedAt: 111,
+      executorReceivedAt: 112, nativeCallStartAt: 113, nativeCallReturnAt: 120, ackSentAt: 121,
+      nativeRoundTripMs: 20, nativeTotalMs: 12, nativeSnapshotMs: 5, nativeValidationMs: 4, nativeSendInputMs: 1,
+    },
   };
   internal.recordProviderTiming(generation, {
     requestId: 'request-A', model: 'gemini-3.5-flash-lite', route: 'text', startedAt: 100,
@@ -48,6 +52,24 @@ test('runtime accumulates usage and exports retry/command/executor timing by req
   assert.equal(exported.streamCompletedAt, 150);
   assert.equal(exported.deltaBeforeStreamEndMs, 39);
   assert.ok(Number.isFinite(exported.executorAckAt));
+  assert.equal(exported.executorReceivedAt, 112);
+  assert.equal(exported.nativeCallStartAt, 113);
+  assert.equal(exported.nativeCallReturnAt, 120);
+  assert.equal(exported.ackSentAt, 121);
+  assert.equal(exported.nativeRoundTripMs, 20, 'snapshot merges preserve the monotonic host measurement');
+  assert.equal(metrics.actionTimings[0].executorReceivedAt, 112);
+  assert.equal(metrics.actionTimings[0].nativeCallStartAt, 113);
+  assert.equal(metrics.actionTimings[0].nativeCallReturnAt, 120);
+  assert.equal(metrics.actionTimings[0].ackSentAt, 121);
+  assert.equal(metrics.actionTimings[0].nativeRoundTripMs, 20);
+  assert.equal(metrics.actionTimings[0].hostPreNativeMs, 1);
+  assert.equal(metrics.actionTimings[0].nativeRoundTripResidualMs, 8);
+  assert.equal(metrics.actionTimings[0].hostResponseToAckMs,
+    metrics.actionTimings[0].actionAt - 120);
+  assert.equal(metrics.providerRequests[0].primaryAttempts, 0);
+  assert.equal(metrics.providerRequests[0].fallbackUsed, false);
+  assert.equal(metrics.providerRequests[0].fallbackModel, null);
+  assert.equal(metrics.providerRequests[0].finalStatus, 'streaming');
   assert.equal(metrics.actionTimings[0].requestId, 'request-A');
   assert.equal(metrics.actionTimings[0].deltaBeforeStreamEndMs, 39);
   assert.equal(metrics.commandTimings.length, 1);
@@ -138,5 +160,70 @@ test('late provider snapshots update action rows without regressing first timing
   assert.deepEqual(exported.usage, { totalTokens: 12 });
   assert.equal(exported.attempts?.length, 1);
   assert.equal(exported.commandTimings?.[0].parsedAt, now - 30);
+  await runtime.stop();
+});
+
+test('explicit acknowledgements and late native phases survive snapshot merges', async () => {
+  const runtime = new AgentRuntime(config());
+  const internal = runtime as any;
+  const generation = internal.lifecycleGeneration;
+  const command: Command = {
+    id: 'gemini-phase', type: 'click', target: '1', label: 'One', frameSensitive: true,
+    frameId: 1, uiVersion: 1, semanticHash: 'a'.repeat(64), intentRevision: 1,
+    intentAt: 100, frameAt: 100, completedAt: 110, requestId: 'request-phase', origin: 'model', route: 'text',
+    timing: {
+      streamId: 'stream-phase', requestId: 'request-phase', commandIndex: 0, multiStep: true,
+      parsedAt: 110, dispatchedAt: 111, executorStartedAt: 112, executorAckAt: 130,
+    },
+  };
+  internal.recordAction(command, true, 'explicit acknowledgement');
+  internal.recordAction(command, true, 'duplicate callback must not create another action');
+  assert.equal(runtime.getMetrics().actionTimings.length, 1);
+  assert.equal(runtime.getMetrics().actionTimings[0].actionAt, 130);
+  assert.equal(runtime.getMetrics().actionTimings[0].finalIntentToActionMs, 30);
+
+  const request = {
+    requestId: 'request-phase', model: 'gemini-3.5-flash-lite', route: 'text', startedAt: 100,
+    promptBytes: 1, promptSha256: 'a'.repeat(64), promptTargetCount: 1, promptEligibleCount: 1,
+    promptOmittedCount: 0, rankMs: 0, mediaIncluded: false, needVision: false,
+    intentRequiresVision: false, visionReason: 'clean', visionRetry: false,
+    priorityRequested: false, retryCount: 0, primaryAttempts: 1, fallbackUsed: false, fallbackModel: null,
+    finalStatus: 'streaming', streaming: true, serverSideConversationStorage: false,
+    commandTimings: [{
+      ...command.timing!, executorReceivedAt: 112, nativeCallStartAt: 113, nativeCallReturnAt: 120,
+      ackSentAt: 121, nativeRoundTripMs: 20, nativeTotalMs: 12, nativeSnapshotMs: 5,
+      nativeValidationMs: 4, nativeSendInputMs: 1,
+    }],
+  };
+  internal.recordProviderTiming(generation, request);
+  let action = runtime.getMetrics().actionTimings[0];
+  assert.equal(action.executorReceivedAt, 112);
+  assert.equal(action.nativeCallStartAt, 113);
+  assert.equal(action.nativeCallReturnAt, 120);
+  assert.equal(action.ackSentAt, 121);
+  assert.equal(action.nativeRoundTripMs, 20);
+  assert.equal(action.hostPreNativeMs, 1);
+  assert.equal(action.hostResponseToAckMs, 10);
+  assert.equal(action.nativeRoundTripResidualMs, 8);
+
+  internal.recordProviderTiming(generation, {
+    ...request,
+    commandTimings: [{
+      streamId: 'stream-phase', requestId: 'request-phase', commandIndex: 0, multiStep: true,
+      parsedAt: 999, dispatchedAt: 999, executorStartedAt: 999, executorAckAt: 999,
+      executorReceivedAt: 999, nativeCallStartAt: 999, nativeCallReturnAt: 999,
+      ackSentAt: 999, nativeRoundTripMs: 0, nativeTotalMs: 999,
+    }],
+  });
+  action = runtime.getMetrics().actionTimings[0];
+  const exported = runtime.getMetrics().providerRequests[0].commandTimings?.[0];
+  assert.equal(action.parsedAt, 110);
+  assert.equal(action.executorAckAt, 130);
+  assert.equal(action.nativeCallStartAt, 113);
+  assert.equal(action.nativeRoundTripMs, 20);
+  assert.equal(action.nativeTotalMs, 12);
+  assert.equal(action.hostResponseToAckMs, 10);
+  assert.equal(exported?.nativeCallStartAt, 113);
+  assert.equal(exported?.nativeRoundTripMs, 20);
   await runtime.stop();
 });

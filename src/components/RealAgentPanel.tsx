@@ -8,7 +8,7 @@ interface ActionTimingView {
   type: string;
   ok: boolean;
   route?: string;
-  finalIntentToActionMs: number;
+  finalIntentToActionMs?: number;
 }
 
 interface EngineStatsView {
@@ -207,7 +207,9 @@ export function RealAgentPanel() {
     { label: 'Gemini vision', values: successfulClicks.filter((timing) => timing.route === 'vision') },
   ].map((route) => ({
     ...route,
-    p95: percentile(route.values.map((timing) => timing.finalIntentToActionMs), 95),
+    p95: percentile(route.values
+      .map((timing) => timing.finalIntentToActionMs)
+      .filter((value): value is number => value !== undefined && Number.isFinite(value) && value >= 0), 95),
   }));
   const unclassifiedClicks = successfulClicks.filter((timing) => !['fast-path', 'text', 'uia-text', 'vision'].includes(timing.route ?? '')).length;
   const frameTransportP95 = percentile((snapshot.metrics?.frameTransportMs ?? []) as number[], 95);

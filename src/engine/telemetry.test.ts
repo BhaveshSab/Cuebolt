@@ -1,13 +1,38 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeCommandTiming, mergeRequestTiming, type CommandTiming, type RequestTimingLike } from './telemetry';
+import { measureElapsed, measureFinalIntentToAction, measureLatestStimulusToAction, measureNativePhaseAttribution, mergeCommandTiming, mergeRequestTiming, type CommandTiming, type RequestTimingLike } from './telemetry';
 
 const base = (): CommandTiming => ({
   streamId: 'stream-A', requestId: 'request-A', commandIndex: 0,
   multiStep: true, parsedAt: 100,
 });
 
-test('timing merge preserves first observations and recomputes every derived duration', () => {
+test('acknowledgement latency rejects negative and non-finite clock evidence', () => {
+  const command = { intentAt: 100, frameAt: 120 };
+  assert.equal(measureFinalIntentToAction(command, 130), 30);
+  assert.equal(measureLatestStimulusToAction(command, 130), 10);
+  for (const invalidAt of [90, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(measureFinalIntentToAction(command, invalidAt), undefined);
+    assert.equal(measureLatestStimulusToAction(command, invalidAt), undefined);
+  }
+  assert.equal(measureFinalIntentToAction({ intentAt: Number.NaN }, 130), undefined);
+  assert.equal(measureLatestStimulusToAction({ intentAt: 100, frameAt: Number.NaN }, 130), undefined);
+  assert.equal(measureElapsed(100, 90), undefined);
+  assert.equal(measureElapsed(100, Number.NaN), undefined);
+  const invalidCommand = mergeCommandTiming(undefined, {
+    ...base(), dispatchedAt: 100, executorStartedAt: 90, executorAckAt: 80,
+  });
+  assert.equal(invalidCommand.queueDurationMs, undefined);
+  assert.equal(invalidCommand.executorDurationMs, undefined);
+  const invalidRequest = mergeRequestTiming<RequestTimingLike>(undefined, {
+    startedAt: 100, firstTokenAt: 90, firstCommandAt: 80, streamCompletedAt: 70,
+  });
+  assert.equal(invalidRequest.ttftMs, undefined);
+  assert.equal(invalidRequest.timeToFirstCommandMs, undefined);
+  assert.equal(invalidRequest.streamDurationMs, undefined);
+});
+
+test('timing merge preserves first observations and recomputes timestamp-derived durations', () => {
   const previous: CommandTiming = {
     ...base(), dispatchedAt: 110, executorStartedAt: 120, executorAckAt: 130,
     queueDurationMs: 999, executorDurationMs: 999, deltaBeforeStreamEndMs: 999,
@@ -28,6 +53,41 @@ test('timing merge preserves first observations and recomputes every derived dur
   assert.equal(merged.deltaBeforeStreamEndMs, 40);
   assert.equal(previous.streamCompletedAt, undefined, 'merge does not mutate the earlier snapshot');
   assert.equal(lateProviderSnapshot.deltaBeforeStreamEndMs, 0, 'merge does not mutate the incoming snapshot');
+});
+
+test('native attribution preserves monotonic round trip and leaves inconsistent phases unknown', () => {
+  const timing: CommandTiming = {
+    ...base(), executorReceivedAt: 112, nativeCallStartAt: 113, nativeCallReturnAt: 120,
+    executorAckAt: 130, nativeRoundTripMs: 20, nativeTotalMs: 12,
+  };
+  const merged = mergeCommandTiming(timing, {
+    ...base(), nativeCallStartAt: 999, nativeCallReturnAt: 999, nativeRoundTripMs: 0,
+  });
+  assert.equal(merged.nativeRoundTripMs, 20);
+  assert.deepEqual(measureNativePhaseAttribution({ timing: merged }), {
+    hostPreNativeMs: 1, hostResponseToAckMs: 10, nativeRoundTripResidualMs: 8,
+  });
+  assert.deepEqual(measureNativePhaseAttribution({
+    timing: { ...timing, nativeRoundTripMs: 10, executorAckAt: undefined },
+  }), {
+    hostPreNativeMs: 1, hostResponseToAckMs: undefined, nativeRoundTripResidualMs: undefined,
+  });
+  const wallClockOnly = mergeCommandTiming(undefined, {
+    ...base(), nativeCallStartAt: 100, nativeCallReturnAt: 110,
+  });
+  assert.equal(wallClockOnly.nativeRoundTripMs, undefined, 'wall-clock timestamps never substitute for a monotonic measurement');
+  const lateMonotonic = mergeCommandTiming(wallClockOnly, {
+    ...base(), nativeCallStartAt: 999, nativeCallReturnAt: 999, nativeRoundTripMs: 20,
+  });
+  assert.equal(lateMonotonic.nativeRoundTripMs, 20, 'a later real monotonic observation fills an unknown field');
+  const recoveredInvalid = mergeCommandTiming(
+    { ...base(), nativeRoundTripMs: -5 },
+    { ...base(), nativeRoundTripMs: 20 },
+  );
+  assert.equal(recoveredInvalid.nativeRoundTripMs, 20, 'an invalid earlier value does not block valid later evidence');
+  assert.equal(measureNativePhaseAttribution({
+    timing: { ...timing, nativeRoundTripMs: -5, nativeTotalMs: -10 },
+  }).nativeRoundTripResidualMs, undefined, 'negative source phases remain unknown');
 });
 
 test('timing merge clears derived values when their source timestamps are absent', () => {

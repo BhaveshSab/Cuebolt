@@ -39,6 +39,35 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
     return dropped;
   }
 
+  /** Return a stable snapshot of pending values, excluding the active consumer. */
+  snapshot(): T[] {
+    return [...this.values];
+  }
+
+  /**
+   * Atomically transform pending values. A null result removes that value;
+   * waiters and the currently executing value are never modified.
+   */
+  updateWhere(predicate: (value: T) => boolean, update: (value: T) => T | null): { updated: T[]; removed: T[] } {
+    const updated: T[] = [];
+    const removed: T[] = [];
+    const retained: T[] = [];
+    for (const value of this.values) {
+      if (!predicate(value)) {
+        retained.push(value);
+        continue;
+      }
+      const next = update(value);
+      if (next === null) removed.push(value);
+      else {
+        retained.push(next);
+        updated.push(next);
+      }
+    }
+    this.values = retained;
+    return { updated, removed };
+  }
+
   /** Remove matching pending values without disturbing the active consumer. */
   removeWhere(predicate: (value: T) => boolean): T[] {
     const removed: T[] = [];

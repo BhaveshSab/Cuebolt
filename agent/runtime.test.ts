@@ -49,7 +49,7 @@ test('dry-run runtime constructs, starts, and executes a typed command without O
     assert.equal(timings.length, 1);
     assert.equal(timings[0].type, 'wait');
     assert.equal(timings[0].ok, true);
-    assert.ok(timings[0].finalIntentToActionMs >= 0);
+    assert.ok((timings[0].finalIntentToActionMs ?? -1) >= 0);
     assert.ok(timings[0].commandCompletedAt <= timings[0].actionAt);
   } finally {
     await runtime.stop();
@@ -245,6 +245,73 @@ test('a late snapshot from a stopped session cannot unlock its replacement', asy
   assert.equal(runtime.nativeState, 'ready');
   assert.equal(internal.nativeSnapshotBusy, false);
   await runtime.stop();
+});
+
+test('a poll completing after acknowledgement is stale and queues behind post-action capture', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const oldResponse = deferred<NativeSnapshot>();
+  const freshResponse = deferred<NativeSnapshot>();
+  let snapshotCalls = 0;
+  let oldStarted!: () => void;
+  const oldStart = new Promise<void>((resolve) => { oldStarted = resolve; });
+  let freshStarted!: () => void;
+  const freshStart = new Promise<void>((resolve) => { freshStarted = resolve; });
+  const frames: unknown[] = [];
+  internal.running = true;
+  internal.nativeSnapshot = snapshot(hashA);
+  internal.engine = {
+    pushFrame: (frame: unknown) => frames.push(frame),
+    getSnapshot: () => ({ frame: null, intent: null, stats: {}, activeInference: null }),
+    stop: async () => undefined,
+  };
+  internal.executor = {
+    snapshot: () => {
+      snapshotCalls += 1;
+      if (snapshotCalls === 1) {
+        oldStarted();
+        return oldResponse.promise;
+      }
+      if (snapshotCalls === 2) {
+        freshStarted();
+        return freshResponse.promise;
+      }
+      return Promise.resolve(snapshot(hashC, false, 'Later poll'));
+    },
+    close: () => undefined,
+  };
+  const command = click(hashA);
+  const oldPoll = internal.refreshNativeSnapshot();
+  let postAction: Promise<any> = Promise.resolve(null);
+  try {
+    await oldStart;
+    assert.equal(snapshotCalls, 1);
+    internal.holdNativeAction(command);
+    postAction = internal.capturePostActionFrame();
+    oldResponse.resolve(snapshot(hashB, false, 'Stale pre-click poll'));
+    await oldPoll;
+    assert.equal(internal.nativeSnapshot.semanticHash, hashA, 'the old poll must not publish after acknowledgement');
+    assert.equal(frames.length, 0);
+    await freshStart;
+    assert.equal(snapshotCalls, 2, 'post-action capture waits for the older helper operation');
+    assert.equal(internal.nativeSnapshot.semanticHash, hashA);
+    freshResponse.resolve(snapshot(hashC, false, 'Fresh post-action target'));
+    const freshFrame = await postAction;
+    assert.equal(freshFrame.semanticHash, hashC);
+    assert.equal(internal.nativeSnapshot.semanticHash, hashC);
+    assert.equal(frames.length, 0, 'only the engine may install the returned revalidation frame');
+    internal.settleNativeAction(command);
+    assert.equal(internal.nativeActionBarrierCount, 0);
+    await internal.refreshNativeSnapshot();
+    assert.equal(internal.nativeSnapshotBusy, false, 'early stale returns must not strand the busy flag');
+    assert.equal(internal.nativeSnapshot.scene.title, 'Later poll');
+  } finally {
+    internal.settleNativeAction(command);
+    oldResponse.resolve(snapshot(hashB));
+    freshResponse.resolve(snapshot(hashC));
+    await Promise.allSettled([oldPoll, postAction]);
+    await runtime.stop();
+  }
 });
 
 test('runtime metrics omit frame media before control-channel JSON serialization', async () => {

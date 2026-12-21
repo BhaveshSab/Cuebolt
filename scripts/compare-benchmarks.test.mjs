@@ -60,6 +60,13 @@ test('comparator computes paired nearest-rank statistics without inferring task 
   assert.equal(comparison.sequential.outcomeUnverifiedTrials, 2);
   assert.equal(comparison.concurrent.outcomeUnverifiedTrials, 2);
   assert.equal(comparison.taskSuccessVerified, false);
+  assert.equal(comparison.sequential.latencyGatePassed, false);
+  assert.equal(comparison.concurrent.latencyGatePassed, false, 'exactly 1,000 ms does not pass');
+  assert.match(markdown, /p95 <1,000 ms gate \(complete coverage\)/);
+  const empty = compareBenchmarkPayloads(payload('sequential', []), payload('concurrent', []));
+  assert.equal(empty.comparison.sequential.latencyGatePassed, null);
+  assert.equal(empty.comparison.concurrent.latencyGatePassed, null);
+  assert.match(empty.markdown, /UNKNOWN \(no trials\)/);
   assert.match(markdown, /\| Task outcome \|/);
   assert.match(markdown, /0 verified \/ 2 unverified/);
   assert.ok(comparison.warnings.some((warning) => warning.includes('not task success')));
@@ -90,7 +97,17 @@ test('comparator retains failed trials in the pass-rate denominator and warns ab
   const { comparison } = compareBenchmarkPayloads(sequential, concurrent);
   assert.equal(comparison.sequential.under1sPassRate, 0);
   assert.equal(comparison.concurrent.under1sPassRate, 0.5);
+  assert.equal(comparison.sequential.latencyGatePassed, false, 'missing trials fail coverage');
+  assert.equal(comparison.concurrent.latencyGatePassed, false, 'missing trials fail coverage');
   assert.equal(comparison.pairedTrialCount, 0);
+  const allMissing = compareBenchmarkPayloads(
+    payload('sequential', [run(0, null)]),
+    payload('concurrent', [run(0, null)]),
+  );
+  assert.equal(allMissing.comparison.sequential.latencyGatePassed, false, 'nonempty all-missing coverage fails, rather than becoming unknown');
+  assert.equal(allMissing.comparison.concurrent.latencyGatePassed, false);
+  assert.match(allMissing.markdown, /FAIL \(0\/1 samples; p95 —\)/);
+  assert.doesNotMatch(allMissing.markdown, /UNKNOWN/);
   assert.ok(comparison.warnings.some((warning) => warning.includes('Vision was requested')));
   assert.ok(comparison.warnings.some((warning) => warning.includes('failed/no-action')));
 });
@@ -121,6 +138,8 @@ test('README comparison markers are replaced once and malformed markers fail clo
     payload('sequential', [run(0, 1000)]),
     payload('concurrent', [run(0, 500)]),
   );
+  assert.equal(comparison.sequential.latencyGatePassed, false);
+  assert.equal(comparison.concurrent.latencyGatePassed, true);
   try {
     await writeFile(path, '# Title\n\n<!-- REAL-BENCHMARK-COMPARISON:START -->old<!-- REAL-BENCHMARK-COMPARISON:END -->\n');
     await updateReadme(path, markdown, comparison);

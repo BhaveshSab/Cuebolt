@@ -8,7 +8,17 @@ import { DeepgramStt } from './DeepgramStt';
 import { DryRunModel } from './DryRunModel';
 import { DryRunExecutor, WindowsNativeExecutor, type NativeSnapshot, type NativeSnapshotProvider } from './Executors';
 import { accumulateGeminiUsage, GeminiModelAdapter, type GeminiRequestTiming, type GeminiUsage } from './GeminiModelAdapter';
-import { commandTimingKey, markCommandExecutorAck, mergeCommandTiming, mergeRequestTiming, type CommandTiming, type CommandTimingPhase } from '../src/engine/telemetry';
+import {
+  commandTimingKey,
+  markCommandExecutorAck,
+  measureFinalIntentToAction,
+  measureLatestStimulusToAction,
+  measureNativePhaseAttribution,
+  mergeCommandTiming,
+  mergeRequestTiming,
+  type CommandTiming,
+  type CommandTimingPhase,
+} from '../src/engine/telemetry';
 import { LocalCommandRouter, type LocalRouteDiagnostic } from './LocalCommandRouter';
 
 export interface ActionTiming {
@@ -21,8 +31,8 @@ export interface ActionTiming {
   frameAt: number;
   commandCompletedAt: number;
   actionAt: number;
-  finalIntentToActionMs: number;
-  latestStimulusToActionMs: number;
+  finalIntentToActionMs?: number;
+  latestStimulusToActionMs?: number;
   route?: ActionRoute;
   requestId?: string;
   origin?: 'local' | 'model';
@@ -33,6 +43,10 @@ export interface ActionTiming {
   queuedAt?: number;
   dispatchedAt?: number;
   executorStartedAt?: number;
+  executorReceivedAt?: number;
+  nativeCallStartAt?: number;
+  nativeCallReturnAt?: number;
+  ackSentAt?: number;
   executorAckAt?: number;
   streamCompletedAt?: number;
   deltaBeforeStreamEndMs?: number;
@@ -43,6 +57,10 @@ export interface ActionTiming {
   nativeValidationMs?: number;
   nativeSendInputMs?: number;
   nativeTotalMs?: number;
+  nativeRoundTripMs?: number;
+  hostPreNativeMs?: number;
+  hostResponseToAckMs?: number;
+  nativeRoundTripResidualMs?: number;
   invalidatedAt?: number;
   invalidationReason?: string;
 }
@@ -94,6 +112,10 @@ export class AgentRuntime {
   private nativePoll: ReturnType<typeof setInterval> | null = null;
   private nativeSnapshot: NativeSnapshot | null = null;
   private nativeSnapshotBusy = false;
+  private nativePostActionSnapshots = 0;
+  private nativeCaptureChain: Promise<void> = Promise.resolve();
+  private nativeActionBarriers = new WeakSet<Command>();
+  private nativeActionBarrierCount = 0;
   private lifecycleGeneration = 0;
   private finalUtteranceSequence = 0;
   private lastNativeErrorAt = 0;
@@ -107,6 +129,7 @@ export class AgentRuntime {
   private readonly commandTimingLedger = new Map<string, CommandTiming>();
   /** Exact object identity avoids conflating repeated IDs such as `gemini-1`. */
   private readonly actionTimingCommands = new WeakMap<ActionTiming, Command>();
+  private recordedActions = new WeakSet<Command>();
   private sendControl: (message: HostControlMessage) => void = () => undefined;
   private readonly config: AgentConfig;
 
@@ -150,6 +173,13 @@ export class AgentRuntime {
     this.commandTimingLedger.clear();
     this.nativeSnapshot = null;
     this.nativeSnapshotBusy = false;
+    this.nativePostActionSnapshots = 0;
+    this.nativeCaptureChain = Promise.resolve();
+    this.nativeActionBarriers = new WeakSet<Command>();
+    this.nativeActionBarrierCount = 0;
+    this.recordedActions = new WeakSet<Command>();
+    // Do not inherit a previous session's native execution barrier.
+    this.executor = null;
     this.finalUtteranceSequence = 0;
     this.lastSemanticHash = '';
     this.uiVersion = 0;
@@ -201,7 +231,11 @@ export class AgentRuntime {
         this.config.requireApproval,
         (command) => this.requestApproval(command),
         (command, ok, detail) => {
-          if (generation === this.lifecycleGeneration) this.recordAction(command, ok, detail);
+          if (generation !== this.lifecycleGeneration) return;
+          // The executor's own in-flight flag ends when execute() returns. Keep
+          // a separate acknowledgement barrier through post-action revalidation.
+          if (ok) this.holdNativeAction(command);
+          this.recordAction(command, ok, detail);
         },
         (command) => {
           if (generation !== this.lifecycleGeneration) {
@@ -261,8 +295,14 @@ export class AgentRuntime {
       now: () => Date.now(),
       minInferenceIntervalMs: this.config.gemini.minInferenceIntervalMs ?? 500,
       streamedMultiStep: this.config.gemini.multiStep === true,
+      captureAfterAction: !this.config.dryRun && this.config.gemini.multiStep === true
+        ? (command) => this.capturePostActionFrame(generation)
+        : undefined,
       onCommandTiming: (command, phase) => {
         if (generation === this.lifecycleGeneration) this.recordCommandTiming(command, phase);
+      },
+      onExecutionSettled: (command) => {
+        if (generation === this.lifecycleGeneration) this.settleNativeAction(command);
       },
       // Live UI-only changes after an acknowledged click must not open another
       // provider stream for the same finalized intent revision.
@@ -317,6 +357,9 @@ export class AgentRuntime {
     // Hold live frames until UI Automation can supply matching target semantics.
     // The latest packet remains stored and is released when a stable snapshot arrives.
     if (!this.config.dryRun && (!this.nativeSnapshot || this.nativeSnapshot.truncated)) return;
+    // Hold browser frames while native input is being acknowledged. The
+    // post-action UIA capture below is the authoritative next semantic frame.
+    if (this.nativePostActionSnapshots > 0 || this.nativeCaptureBlocked) return;
     const semanticHash = this.nativeSnapshot?.semanticHash ?? (this.config.dryRun
       ? 'dry-run-static-ui'
       : createHash('sha256').update(packet.jpeg).digest('hex'));
@@ -328,6 +371,7 @@ export class AgentRuntime {
     const frame: ScreenFrame = {
       frameId: packet.frameId,
       capturedAt,
+      foregroundHwnd: this.nativeSnapshot?.foregroundHwnd,
       uiVersion: this.uiVersion,
       semanticHash,
       scene: this.nativeSnapshot?.scene ?? {
@@ -467,6 +511,22 @@ export class AgentRuntime {
     this.latestPacket = null;
   }
 
+  private holdNativeAction(command: Command): void {
+    if (this.nativeActionBarriers.has(command)) return;
+    this.nativeActionBarriers.add(command);
+    this.nativeActionBarrierCount += 1;
+  }
+
+  private settleNativeAction(command: Command): void {
+    if (!this.nativeActionBarriers.delete(command)) return;
+    this.nativeActionBarrierCount = Math.max(0, this.nativeActionBarrierCount - 1);
+  }
+
+  private get nativeCaptureBlocked(): boolean {
+    return this.nativeActionBarrierCount > 0 ||
+      (this.executor instanceof WindowsNativeExecutor && this.executor.nativeInputInFlight);
+  }
+
   private assertCommandCurrent(command: Command): void {
     const snapshot = this.engine?.getSnapshot();
     const reason = command.frameSensitive !== false && !this.nativeSnapshot
@@ -483,13 +543,28 @@ export class AgentRuntime {
 
   private async refreshNativeSnapshot(generation = this.lifecycleGeneration): Promise<void> {
     const executor = this.executor;
-    if (!executor || this.nativeSnapshotBusy || !this.running || generation !== this.lifecycleGeneration) return;
+    if (!executor || this.nativeSnapshotBusy || this.nativePostActionSnapshots > 0 ||
+        !this.running || generation !== this.lifecycleGeneration || this.nativeCaptureBlocked) return;
     this.nativeSnapshotBusy = true;
+    const operation = this.nativeCaptureChain.then(() => this.refreshNativeSnapshotSerialized(generation, executor));
+    this.nativeCaptureChain = operation.catch(() => undefined);
+    try {
+      await operation;
+    } finally {
+      if (generation === this.lifecycleGeneration) this.nativeSnapshotBusy = false;
+    }
+  }
+
+  private async refreshNativeSnapshotSerialized(generation: number, executor: NonNullable<AgentRuntime['executor']>): Promise<void> {
+    if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor ||
+        this.nativePostActionSnapshots > 0 || this.nativeCaptureBlocked) return;
     const previousState = this.nativeState;
     try {
       const next = await executor.snapshot();
-      // A response from a disconnected/replaced helper must never unlock this session.
-      if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor) return;
+      // The click may have started while this older poll was inside the helper.
+      // Its response is stale and must not overwrite the post-action epoch.
+      if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor ||
+          this.nativePostActionSnapshots > 0 || this.nativeCaptureBlocked) return;
       const changed = this.nativeSnapshot?.semanticHash !== next.semanticHash;
       this.nativeSnapshot = next;
       if (changed && this.latestPacket) this.acceptFrame(this.latestPacket);
@@ -505,8 +580,53 @@ export class AgentRuntime {
         this.sendControl({ type: 'host-error', message: `Native snapshot: ${errorMessage(error)}` });
       }
       this.publishNativeState(previousState);
+    }
+  }
+
+  /** Capture the trusted post-click UIA frame used only by stream revalidation. */
+  private async capturePostActionFrame(generation = this.lifecycleGeneration): Promise<ScreenFrame | null> {
+    const executor = this.executor;
+    if (this.config.dryRun || !executor || !this.running || generation !== this.lifecycleGeneration) return null;
+    this.nativePostActionSnapshots += 1;
+    const operation = this.nativeCaptureChain.then(() => this.capturePostActionFrameSerialized(generation, executor));
+    this.nativeCaptureChain = operation.then(() => undefined, () => undefined);
+    try {
+      return await operation;
     } finally {
-      if (generation === this.lifecycleGeneration) this.nativeSnapshotBusy = false;
+      if (generation === this.lifecycleGeneration) this.nativePostActionSnapshots -= 1;
+    }
+  }
+
+  private async capturePostActionFrameSerialized(generation: number, executor: NonNullable<AgentRuntime['executor']>): Promise<ScreenFrame | null> {
+    if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor) return null;
+    const previousState = this.nativeState;
+    try {
+      // The queue above waits for any older periodic/post-action helper read.
+      const next = await executor.snapshot();
+      if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor) return null;
+      const changed = this.nativeSnapshot?.semanticHash !== next.semanticHash;
+      this.nativeSnapshot = next;
+      this.lastSemanticHash = next.semanticHash;
+      if (changed) this.uiVersion += 1;
+      const previousFrame = this.engine?.getSnapshot().frame;
+      const frame: ScreenFrame = {
+        frameId: (previousFrame?.frameId ?? this.latestPacket?.frameId ?? 0) + 1,
+        capturedAt: next.capturedAt,
+        foregroundHwnd: next.foregroundHwnd,
+        uiVersion: this.uiVersion,
+        semanticHash: next.semanticHash,
+        scene: next.scene,
+      };
+      this.publishNativeState(previousState);
+      this.publishMetrics();
+      return frame;
+    } catch (error) {
+      if (this.running && generation === this.lifecycleGeneration && executor === this.executor) {
+        this.nativeSnapshot = null;
+        this.sendControl({ type: 'host-error', message: `Native post-action snapshot: ${errorMessage(error)}` });
+        this.publishNativeState(previousState);
+      }
+      return null;
     }
   }
 
@@ -564,9 +684,10 @@ export class AgentRuntime {
   private syncActionTiming(next: CommandTiming): void {
     const fields = [
       'requestId', 'streamId', 'commandIndex', 'parsedAt', 'queuedAt', 'dispatchedAt',
-      'executorStartedAt', 'executorAckAt', 'streamCompletedAt', 'deltaBeforeStreamEndMs',
+      'executorStartedAt', 'executorReceivedAt', 'nativeCallStartAt', 'nativeCallReturnAt', 'ackSentAt',
+      'executorAckAt', 'streamCompletedAt', 'deltaBeforeStreamEndMs',
       'executorDurationMs', 'queueDurationMs', 'approvalMs', 'nativeSnapshotMs',
-      'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs', 'invalidatedAt',
+      'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs', 'nativeRoundTripMs', 'invalidatedAt',
       'invalidationReason',
     ] as const;
     for (const action of this.metrics.actionTimings) {
@@ -581,6 +702,10 @@ export class AgentRuntime {
         queuedAt: action.queuedAt,
         dispatchedAt: action.dispatchedAt,
         executorStartedAt: action.executorStartedAt,
+        executorReceivedAt: action.executorReceivedAt,
+        nativeCallStartAt: action.nativeCallStartAt,
+        nativeCallReturnAt: action.nativeCallReturnAt,
+        ackSentAt: action.ackSentAt,
         executorAckAt: action.executorAckAt,
         streamCompletedAt: action.streamCompletedAt,
         deltaBeforeStreamEndMs: action.deltaBeforeStreamEndMs,
@@ -591,6 +716,7 @@ export class AgentRuntime {
         nativeValidationMs: action.nativeValidationMs,
         nativeSendInputMs: action.nativeSendInputMs,
         nativeTotalMs: action.nativeTotalMs,
+        nativeRoundTripMs: action.nativeRoundTripMs,
         invalidatedAt: action.invalidatedAt,
         invalidationReason: action.invalidationReason,
       };
@@ -598,6 +724,7 @@ export class AgentRuntime {
       for (const field of fields) {
         (action as unknown as Record<string, unknown>)[field] = merged[field];
       }
+      Object.assign(action, measureNativePhaseAttribution({ timing: merged }));
     }
   }
 
@@ -611,14 +738,27 @@ export class AgentRuntime {
     const index = this.metrics.providerRequests.findIndex((request) => request.requestId === timing.requestId);
     const previous = index >= 0 ? this.metrics.providerRequests[index] : undefined;
     const merged = mergeRequestTiming(previous, timing);
+    const terminalStatus = previous && ['completed', 'error', 'aborted'].includes(previous.finalStatus)
+      ? previous.finalStatus
+      : undefined;
     const copy: GeminiRequestTiming = {
       ...merged,
+      primaryAttempts: merged.attempts?.length ?? merged.primaryAttempts ?? 0,
+      fallbackUsed: merged.fallbackUsed === true,
+      fallbackModel: merged.fallbackModel ?? null,
+      finalStatus: terminalStatus ?? merged.finalStatus ?? (merged.error
+        ? 'error'
+        : merged.streamCompletedAt !== undefined ? 'completed' : 'streaming'),
       usage: merged.usage ? { ...merged.usage } : undefined,
       attempts: merged.attempts?.map((attempt) => ({
         ...attempt,
         usage: attempt.usage ? { ...attempt.usage } : undefined,
       })),
-      commandTimings: timing.commandTimings?.map((commandTiming) => ({ ...commandTiming })),
+      // Store the same merged observations that getMetrics() exports; a late
+      // provider snapshot must not reintroduce stale raw command fields.
+      commandTimings: [...this.commandTimingLedger.values()]
+        .filter((commandTiming) => commandTiming.requestId === timing.requestId)
+        .map((commandTiming) => ({ ...commandTiming })),
     };
     if (index >= 0) this.metrics.providerRequests[index] = copy;
     else this.metrics.providerRequests.push(copy);
@@ -627,13 +767,17 @@ export class AgentRuntime {
   }
 
   private recordAction(command: Command, ok: boolean, detail: string): void {
-    const actionAt = Date.now();
-        // The executor's onAction callback is the acknowledgement boundary; the
+    if (this.recordedActions.has(command)) return;
+    this.recordedActions.add(command);
+    // The executor's onAction callback is the acknowledgement boundary; the
     // engine deliberately does not infer acknowledgement from executor return.
+    // Preserve an explicit timestamp supplied by the executor/test double rather
+    // than replacing it with a later diagnostics callback clock.
+    const actionAt = ok ? (command.timing?.executorAckAt ?? Date.now()) : Date.now();
     if (ok) markCommandExecutorAck(command, actionAt);
     this.recordCommandTiming(command, ok ? 'executorAck' : 'dropped');
     const commandTiming = command.timing;
-    const finalIntentToActionMs = actionAt - command.intentAt;
+    const finalIntentToActionMs = measureFinalIntentToAction(command, actionAt);
     const timing: ActionTiming = {
       commandId: command.id,
       type: command.type,
@@ -645,7 +789,7 @@ export class AgentRuntime {
       commandCompletedAt: command.completedAt,
       actionAt,
       finalIntentToActionMs,
-      latestStimulusToActionMs: actionAt - Math.max(command.intentAt, command.frameAt),
+      latestStimulusToActionMs: measureLatestStimulusToAction(command, actionAt),
       route: command.route,
       requestId: command.requestId,
       origin: command.origin,
@@ -656,6 +800,10 @@ export class AgentRuntime {
       queuedAt: commandTiming?.queuedAt,
       dispatchedAt: commandTiming?.dispatchedAt,
       executorStartedAt: commandTiming?.executorStartedAt,
+      executorReceivedAt: commandTiming?.executorReceivedAt,
+      nativeCallStartAt: commandTiming?.nativeCallStartAt,
+      nativeCallReturnAt: commandTiming?.nativeCallReturnAt,
+      ackSentAt: commandTiming?.ackSentAt,
       executorAckAt: commandTiming?.executorAckAt,
       streamCompletedAt: commandTiming?.streamCompletedAt,
       deltaBeforeStreamEndMs: commandTiming?.deltaBeforeStreamEndMs,
@@ -666,6 +814,8 @@ export class AgentRuntime {
       nativeValidationMs: commandTiming?.nativeValidationMs,
       nativeSendInputMs: commandTiming?.nativeSendInputMs,
       nativeTotalMs: commandTiming?.nativeTotalMs,
+      nativeRoundTripMs: commandTiming?.nativeRoundTripMs,
+      ...measureNativePhaseAttribution(command),
       invalidatedAt: commandTiming?.invalidatedAt,
       invalidationReason: commandTiming?.invalidationReason,
     };

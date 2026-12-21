@@ -20,7 +20,9 @@ const elements = calculator ? Array.from({ length: calculatorElementCount }, (_,
   id: 'deploy-button', automationId: 'deploy-button', name: 'Deploy', label: 'Deploy',
   controlType: process.env.FAKE_NATIVE_CONTROL_TYPE || 'Button',
   kind: process.env.FAKE_NATIVE_KIND || 'button', enabled: true,
-  rect: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
+  rect: process.env.FAKE_NATIVE_INVALID_RECT === '1'
+    ? { x: null, y: 0.1, width: 0.2, height: 0.1 }
+    : { x: 0.1, y: 0.1, width: 0.2, height: 0.1 },
   bounds: { left: 10, top: 10, right: 110, bottom: 60, width: 100, height: 50 },
   runtimeId: [1, 2, 3],
   compactId: process.env.FAKE_NATIVE_COMPACT_ID ? Number(process.env.FAKE_NATIVE_COMPACT_ID) : undefined,
@@ -28,6 +30,12 @@ const elements = calculator ? Array.from({ length: calculatorElementCount }, (_,
 record({ type: 'startup', allowed, fullUia: process.argv.includes('--full-uia') });
 
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
+const timingValue = (value) => {
+  if (process.env.FAKE_NATIVE_INVALID_TIMING === 'null') return null;
+  if (process.env.FAKE_NATIVE_INVALID_TIMING === 'string') return String(value);
+  if (process.env.FAKE_NATIVE_INVALID_TIMING === 'negative') return -Math.abs(value);
+  return value;
+};
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 lines.on('line', (line) => {
   let request;
@@ -52,7 +60,7 @@ lines.on('line', (line) => {
       send({ id: request.id, ok: false, stale: true, error: 'Fake stale fence' });
     } else {
       send({ id: request.id, ok: true, ...(process.env.FAKE_NATIVE_OMIT_ACK ? {} : { acknowledged: true }), targetId: request.targetId, semanticHash: hash, x: 60, y: 35,
-        snapshotMs: 1.25, validationMs: 0.5, sendInputMs: 0.25, totalMs: 2, acknowledgedAt: Date.now() });
+        snapshotMs: timingValue(1.25), validationMs: timingValue(0.5), sendInputMs: timingValue(0.25), totalMs: timingValue(2), acknowledgedAt: Date.now(), ackSentAt: timingValue(Date.now()) });
     }
   } else if (request.type === 'capture') {
     // Valid 1×1 JPEG test double; no screen pixels or OS input are involved.

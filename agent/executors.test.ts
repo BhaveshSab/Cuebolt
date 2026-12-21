@@ -86,8 +86,8 @@ test('dry-run execution enforces the same click-only schema and unique-target bo
 test('native executor never clamps an invalid monotonic round trip to zero', { skip }, async (t) => {
   for (const returnedAt of [90, Number.NaN, Number.POSITIVE_INFINITY]) {
     logFixture(t);
-    // Approval start/end, native start, then native return.
-    const clocks = [0, 0, 100, returnedAt];
+    // Approval start/end, native start, request write start/callback, native return.
+    const clocks = [0, 0, 100, 110, 110, returnedAt];
     const executor = new WindowsNativeExecutor(
       fakePath, ['deploy-button'], false, async () => true, () => undefined, () => undefined,
       { monotonicNow: () => clocks.shift() ?? returnedAt },
@@ -119,10 +119,44 @@ test('native helper timing evidence rejects null strings and negative durations'
       assert.equal(currentCommand.timing.nativeSendInputMs, undefined, invalid);
       assert.equal(currentCommand.timing.nativeTotalMs, undefined, invalid);
       assert.equal(currentCommand.timing.ackSentAt, undefined, `${invalid}: invalid current ackSentAt must not use legacy fallback`);
+      assert.equal(currentCommand.timing.nativeHelperReceivedAt, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeHelperDispatchMs, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeResponseSentAt, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeRequestDeliveryMs, undefined, invalid);
+      assert.equal(currentCommand.timing.nativeResponseResidualMs, undefined, invalid);
     } finally {
       executor.close();
       delete process.env.FAKE_NATIVE_INVALID_TIMING;
     }
+  }
+});
+
+test('native IPC diagnostics separate submit, helper dispatch, and response residual', { skip }, async (t) => {
+  const log = logFixture(t);
+  process.env.FAKE_NATIVE_DIAGNOSTICS = '1';
+  t.after(() => { delete process.env.FAKE_NATIVE_DIAGNOSTICS; });
+  const executor = new WindowsNativeExecutor(fakePath, ['deploy-button'], false, async () => true);
+  const currentCommand = command();
+  currentCommand.timing = { streamId: 'ipc-test', commandIndex: 0, multiStep: false, parsedAt: Date.now() };
+  try {
+    await executor.execute(currentCommand, frame());
+    const timing = currentCommand.timing;
+    assert.ok(Number.isFinite(timing.nativeRequestSubmittedAt));
+    assert.ok(Number.isFinite(timing.nativeHostReceivedAt));
+    assert.ok(Number.isFinite(timing.nativeHelperReceivedAt));
+    assert.ok(Number.isFinite(timing.nativeResponseSentAt));
+    assert.equal(timing.nativeHelperDispatchMs, 1.25);
+    assert.equal(timing.nativeRequestDeliveryMs,
+      timing.nativeHelperReceivedAt! - timing.nativeRequestSubmittedAt!);
+    assert.equal(timing.nativeResponseResidualMs,
+      timing.nativeHostReceivedAt! - timing.nativeResponseSentAt!);
+    assert.ok((timing.nativeHostWriteMs ?? -1) >= 0, 'host write uses its monotonic clock');
+    assert.equal(timing.ackSentAt, timing.nativeResponseSentAt);
+    const click = requests(log).find((entry) => entry.type === 'click');
+    assert.equal(click.submittedAt, timing.nativeRequestSubmittedAt);
+  } finally {
+    executor.close();
+    delete process.env.FAKE_NATIVE_DIAGNOSTICS;
   }
 });
 
@@ -204,6 +238,22 @@ test('native stale responses retain StaleCommandError semantics', { skip }, asyn
   const executor = new WindowsNativeExecutor(fakePath, ['stale-button'], false, async () => true);
   try {
     await assert.rejects(executor.execute(command('stale-button'), frame('stale-button')), { name: 'StaleCommandError' });
+  } finally {
+    executor.close();
+  }
+});
+
+test('native input settlement fires after success and failure with no in-flight input left', { skip }, async (t) => {
+  logFixture(t);
+  const settlements: boolean[] = [];
+  const executor = new WindowsNativeExecutor(
+    fakePath, ['deploy-button', 'stale-button'], false, async () => true, () => undefined, () => undefined,
+    { onNativeInputSettled: () => settlements.push(executor.nativeInputInFlight) },
+  );
+  try {
+    await executor.execute(command(), frame());
+    await assert.rejects(executor.execute(command('stale-button'), frame('stale-button')), { name: 'StaleCommandError' });
+    assert.deepEqual(settlements, [false, false]);
   } finally {
     executor.close();
   }
@@ -308,6 +358,9 @@ test('native full-UIA capture and click phase timings remain explicit and valida
     assert.ok(Number.isFinite(currentCommand.timing?.nativeCallReturnAt));
     assert.ok(Number.isFinite(currentCommand.timing?.ackSentAt));
     assert.ok((currentCommand.timing?.nativeRoundTripMs ?? -1) >= 0);
+    assert.equal(currentCommand.timing?.nativeHelperDispatchMs, undefined, 'legacy helpers leave new phases unknown');
+    assert.equal(currentCommand.timing?.nativeRequestDeliveryMs, undefined);
+    assert.equal(currentCommand.timing?.nativeResponseResidualMs, undefined);
     const click = requests(log).find((entry) => entry.type === 'click');
     assert.equal(click.fullUia, true);
     assert.equal(requests(log)[0].fullUia, true);

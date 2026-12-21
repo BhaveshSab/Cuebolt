@@ -41,8 +41,20 @@ lines.on('line', (line) => {
   let request;
   try { request = JSON.parse(line); } catch { return; }
   record(request);
+  const requestReceivedAt = Date.now();
+  const respond = (value) => {
+    if (process.env.FAKE_NATIVE_DIAGNOSTICS === '1' || process.env.FAKE_NATIVE_INVALID_TIMING) {
+      value.requestReceivedAt = timingValue(requestReceivedAt);
+      value.dispatchMs = timingValue(1.25);
+      value.responseSentAt = timingValue(Date.now());
+      if (process.env.FAKE_NATIVE_DIAGNOSTICS === '1' && value.ackSentAt !== undefined) {
+        value.ackSentAt = value.responseSentAt;
+      }
+    }
+    send(value);
+  };
   if (request.type === 'snapshot') {
-    send({
+    respond({
       id: request.id,
       ok: true,
       semanticHash: hash,
@@ -57,19 +69,19 @@ lines.on('line', (line) => {
     });
   } else if (request.type === 'click') {
     if (request.targetId === 'stale-button' || request.expectedHash !== hash) {
-      send({ id: request.id, ok: false, stale: true, error: 'Fake stale fence' });
+      respond({ id: request.id, ok: false, stale: true, error: 'Fake stale fence' });
     } else {
-      send({ id: request.id, ok: true, ...(process.env.FAKE_NATIVE_OMIT_ACK ? {} : { acknowledged: true }), targetId: request.targetId, semanticHash: hash, x: 60, y: 35,
+      respond({ id: request.id, ok: true, ...(process.env.FAKE_NATIVE_OMIT_ACK ? {} : { acknowledged: true }), targetId: request.targetId, semanticHash: hash, x: 60, y: 35,
         snapshotMs: timingValue(1.25), validationMs: timingValue(0.5), sendInputMs: timingValue(0.25), totalMs: timingValue(2), acknowledgedAt: Date.now(), ackSentAt: timingValue(Date.now()) });
     }
   } else if (request.type === 'capture') {
     // Valid 1×1 JPEG test double; no screen pixels or OS input are involved.
-    send({ id: request.id, ok: true, mimeType: 'image/jpeg',
+    respond({ id: request.id, ok: true, mimeType: 'image/jpeg',
       jpegBase64: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPxB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPxB//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=',
       width: 1, height: 1, capturedAt: Date.now(), foregroundHwnd: '42', foregroundWindow });
   } else if (request.type === 'ping') {
-    send({ id: request.id, ok: true, protocol: Number(process.env.FAKE_NATIVE_PROTOCOL ?? 1) });
+    respond({ id: request.id, ok: true, protocol: Number(process.env.FAKE_NATIVE_PROTOCOL ?? 1) });
   } else {
-    send({ id: request.id, ok: false, error: 'Unknown fake request' });
+    respond({ id: request.id, ok: false, error: 'Unknown fake request' });
   }
 });

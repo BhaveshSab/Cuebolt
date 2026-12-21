@@ -58,6 +58,14 @@ export interface ActionTiming {
   nativeSendInputMs?: number;
   nativeTotalMs?: number;
   nativeRoundTripMs?: number;
+  nativeRequestSubmittedAt?: number;
+  nativeHelperReceivedAt?: number;
+  nativeResponseSentAt?: number;
+  nativeHostReceivedAt?: number;
+  nativeHostWriteMs?: number;
+  nativeHelperDispatchMs?: number;
+  nativeRequestDeliveryMs?: number;
+  nativeResponseResidualMs?: number;
   hostPreNativeMs?: number;
   hostResponseToAckMs?: number;
   nativeRoundTripResidualMs?: number;
@@ -109,7 +117,7 @@ export class AgentRuntime {
   private model: ModelAdapter | null = null;
   private executor: (NativeSnapshotProvider & { validate(command: Command, frame: ScreenFrame): boolean; execute(command: Command, frame: ScreenFrame): Promise<void>; close(): void }) | null = null;
   private stt: DeepgramStt | null = null;
-  private nativePoll: ReturnType<typeof setInterval> | null = null;
+  private nativePoll: ReturnType<typeof setTimeout> | null = null;
   private nativeSnapshot: NativeSnapshot | null = null;
   private nativeSnapshotBusy = false;
   private nativePostActionSnapshots = 0;
@@ -245,7 +253,10 @@ export class AgentRuntime {
           }
           this.assertCommandCurrent(command);
         },
-        { fullUiaTree: this.config.gemini.fullUiaTree === true },
+        {
+          fullUiaTree: this.config.gemini.fullUiaTree === true,
+          onNativeInputSettled: () => this.scheduleNativePoll(generation, true),
+        },
       );
       this.stt = new DeepgramStt({
         apiKey: this.config.deepgram.apiKey,
@@ -323,13 +334,7 @@ export class AgentRuntime {
         scene: { name: 'dry-run', title: 'Synthetic dry-run frame', elements: [], status: 'idle' },
       });
     }
-    if (!this.config.dryRun) {
-      this.nativePoll = setInterval(
-        () => void this.refreshNativeSnapshot(generation),
-        this.config.gemini.nativePollIntervalMs ?? 500,
-      );
-      void this.refreshNativeSnapshot(generation);
-    }
+    if (!this.config.dryRun) this.scheduleNativePoll(generation, true);
     this.sendControl({
       type: 'ready',
       dryRun: this.config.dryRun,
@@ -492,8 +497,7 @@ export class AgentRuntime {
     this.running = false;
     this.lifecycleGeneration += 1;
     this.nativeSnapshotBusy = false;
-    if (this.nativePoll) clearInterval(this.nativePoll);
-    this.nativePoll = null;
+    this.clearNativePollTimer();
     for (const pending of this.approvals.values()) {
       clearTimeout(pending.timer);
       pending.resolve(false);
@@ -515,11 +519,34 @@ export class AgentRuntime {
     if (this.nativeActionBarriers.has(command)) return;
     this.nativeActionBarriers.add(command);
     this.nativeActionBarrierCount += 1;
+    // Cancel only a pending timer. A helper read already in flight cannot be
+    // cancelled safely; its generation/barrier checks below keep it stale.
+    this.clearNativePollTimer();
   }
 
   private settleNativeAction(command: Command): void {
     if (!this.nativeActionBarriers.delete(command)) return;
     this.nativeActionBarrierCount = Math.max(0, this.nativeActionBarrierCount - 1);
+    if (this.nativeActionBarrierCount === 0) this.scheduleNativePoll(this.lifecycleGeneration, true);
+  }
+
+  private clearNativePollTimer(): void {
+    if (this.nativePoll) clearTimeout(this.nativePoll);
+    this.nativePoll = null;
+  }
+
+  /** One outstanding timer/read; the next delay starts after the prior read settles. */
+  private scheduleNativePoll(generation: number, immediate = false): void {
+    if (this.config.dryRun || !this.running || generation !== this.lifecycleGeneration ||
+        this.nativeCaptureBlocked || this.nativePostActionSnapshots > 0) return;
+    this.clearNativePollTimer();
+    const interval = this.config.gemini.nativePollIntervalMs ?? 500;
+    this.nativePoll = setTimeout(() => {
+      this.nativePoll = null;
+      void this.refreshNativeSnapshot(generation).finally(() => {
+        this.scheduleNativePoll(generation);
+      });
+    }, immediate ? 0 : interval);
   }
 
   private get nativeCaptureBlocked(): boolean {
@@ -588,12 +615,16 @@ export class AgentRuntime {
     const executor = this.executor;
     if (this.config.dryRun || !executor || !this.running || generation !== this.lifecycleGeneration) return null;
     this.nativePostActionSnapshots += 1;
+    this.clearNativePollTimer();
     const operation = this.nativeCaptureChain.then(() => this.capturePostActionFrameSerialized(generation, executor));
     this.nativeCaptureChain = operation.then(() => undefined, () => undefined);
     try {
       return await operation;
     } finally {
-      if (generation === this.lifecycleGeneration) this.nativePostActionSnapshots -= 1;
+      if (generation === this.lifecycleGeneration) {
+        this.nativePostActionSnapshots = Math.max(0, this.nativePostActionSnapshots - 1);
+        if (this.nativePostActionSnapshots === 0) this.scheduleNativePoll(generation, true);
+      }
     }
   }
 
@@ -687,8 +718,10 @@ export class AgentRuntime {
       'executorStartedAt', 'executorReceivedAt', 'nativeCallStartAt', 'nativeCallReturnAt', 'ackSentAt',
       'executorAckAt', 'streamCompletedAt', 'deltaBeforeStreamEndMs',
       'executorDurationMs', 'queueDurationMs', 'approvalMs', 'nativeSnapshotMs',
-      'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs', 'nativeRoundTripMs', 'invalidatedAt',
-      'invalidationReason',
+      'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs', 'nativeRoundTripMs',
+      'nativeRequestSubmittedAt', 'nativeHelperReceivedAt', 'nativeResponseSentAt', 'nativeHostReceivedAt',
+      'nativeHostWriteMs', 'nativeHelperDispatchMs', 'nativeRequestDeliveryMs', 'nativeResponseResidualMs',
+      'invalidatedAt', 'invalidationReason',
     ] as const;
     for (const action of this.metrics.actionTimings) {
       const command = this.actionTimingCommands.get(action);
@@ -717,6 +750,14 @@ export class AgentRuntime {
         nativeSendInputMs: action.nativeSendInputMs,
         nativeTotalMs: action.nativeTotalMs,
         nativeRoundTripMs: action.nativeRoundTripMs,
+        nativeRequestSubmittedAt: action.nativeRequestSubmittedAt,
+        nativeHelperReceivedAt: action.nativeHelperReceivedAt,
+        nativeResponseSentAt: action.nativeResponseSentAt,
+        nativeHostReceivedAt: action.nativeHostReceivedAt,
+        nativeHostWriteMs: action.nativeHostWriteMs,
+        nativeHelperDispatchMs: action.nativeHelperDispatchMs,
+        nativeRequestDeliveryMs: action.nativeRequestDeliveryMs,
+        nativeResponseResidualMs: action.nativeResponseResidualMs,
         invalidatedAt: action.invalidatedAt,
         invalidationReason: action.invalidationReason,
       };
@@ -776,7 +817,11 @@ export class AgentRuntime {
     const actionAt = ok ? (command.timing?.executorAckAt ?? Date.now()) : Date.now();
     if (ok) markCommandExecutorAck(command, actionAt);
     this.recordCommandTiming(command, ok ? 'executorAck' : 'dropped');
-    const commandTiming = command.timing;
+    // Export the canonical merged record: derived phases are recomputed during
+    // the merge and may not exist on the executor's original mutable object.
+    const commandTiming = command.timing
+      ? this.commandTimingLedger.get(commandTimingKey(command.timing)) ?? command.timing
+      : undefined;
     const finalIntentToActionMs = measureFinalIntentToAction(command, actionAt);
     const timing: ActionTiming = {
       commandId: command.id,
@@ -815,6 +860,14 @@ export class AgentRuntime {
       nativeSendInputMs: commandTiming?.nativeSendInputMs,
       nativeTotalMs: commandTiming?.nativeTotalMs,
       nativeRoundTripMs: commandTiming?.nativeRoundTripMs,
+      nativeRequestSubmittedAt: commandTiming?.nativeRequestSubmittedAt,
+      nativeHelperReceivedAt: commandTiming?.nativeHelperReceivedAt,
+      nativeResponseSentAt: commandTiming?.nativeResponseSentAt,
+      nativeHostReceivedAt: commandTiming?.nativeHostReceivedAt,
+      nativeHostWriteMs: commandTiming?.nativeHostWriteMs,
+      nativeHelperDispatchMs: commandTiming?.nativeHelperDispatchMs,
+      nativeRequestDeliveryMs: commandTiming?.nativeRequestDeliveryMs,
+      nativeResponseResidualMs: commandTiming?.nativeResponseResidualMs,
       ...measureNativePhaseAttribution(command),
       invalidatedAt: commandTiming?.invalidatedAt,
       invalidationReason: commandTiming?.invalidationReason,

@@ -116,6 +116,15 @@ internal sealed class AgentBridge(TargetPolicy policy)
     private const int MaxQueue = 8192;
     private const int MaxDepth = 12;
 
+    private readonly record struct SnapshotMetadata(
+        string AutomationId,
+        string Name,
+        Rect Bounds,
+        bool Enabled,
+        bool Offscreen,
+        string ControlType,
+        bool Focused);
+
     private static readonly HashSet<string> InteractiveControlTypes = new(StringComparer.OrdinalIgnoreCase)
     {
         "Button", "Edit", "Hyperlink", "MenuItem", "TabItem", "CheckBox", "RadioButton",
@@ -157,6 +166,13 @@ internal sealed class AgentBridge(TargetPolicy policy)
         if (virtualWidth <= 0 || virtualHeight <= 0)
             throw new InvalidOperationException("Invalid virtual desktop dimensions");
 
+        // Refresh only the current element's metadata cache when it is dequeued.
+        // This batches property reads without moving their observation earlier
+        // into sibling enumeration. Full references remain available for live
+        // pattern, runtime-id, ancestor-modal, hit-test, and final input fences.
+        // The original bounded TreeWalker and queue limits are unchanged.
+        CacheRequest cacheRequest = CreateSnapshotCacheRequest();
+        bool validateCache = Environment.GetEnvironmentVariable("CUEBOLT_VALIDATE_UIA_CACHE") == "1";
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         EnqueueChildren(window, 1, queue, result);
         int visited = 0;
@@ -171,8 +187,13 @@ internal sealed class AgentBridge(TargetPolicy policy)
             var (element, depth) = queue.Dequeue();
             try
             {
-                string automationId = element.Current.AutomationId ?? "";
-                string name = element.Current.Name ?? "";
+                // GetUpdatedCache returns a new reference; existing references are
+                // not mutated. Read at the same dequeue boundary as the old Current
+                // property sequence rather than at initial child discovery.
+                element = element.GetUpdatedCache(cacheRequest);
+                SnapshotMetadata metadata = ReadMetadata(element, validateCache);
+                string automationId = metadata.AutomationId;
+                string name = metadata.Name;
                 // An empty name: id is not a usable identity. Icon-only controls
                 // with a real AutomationId remain available to the vision route.
                 if (automationId.Length == 0 && name.Length == 0)
@@ -182,11 +203,11 @@ internal sealed class AgentBridge(TargetPolicy policy)
                     continue;
                 }
                 string id = automationId.Length > 0 ? automationId : $"name:{name}";
-                var bounds = element.Current.BoundingRectangle;
-                bool enabled = element.Current.IsEnabled;
-                bool offscreen = element.Current.IsOffscreen;
+                Rect bounds = metadata.Bounds;
+                bool enabled = metadata.Enabled;
+                bool offscreen = metadata.Offscreen;
                 bool usableBounds = !bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0;
-                string controlType = element.Current.ControlType.ProgrammaticName;
+                string controlType = metadata.ControlType;
                 string[] patterns = SupportedPatterns(element);
                 bool interactive = IsInteractive(controlType, patterns);
                 // Full-UIA mode exposes structural/disabled nodes for diagnosis;
@@ -206,7 +227,7 @@ internal sealed class AgentBridge(TargetPolicy policy)
                         Kind = Kind(controlType),
                         Enabled = enabled,
                         Offscreen = offscreen,
-                        Focused = element.Current.HasKeyboardFocus,
+                        Focused = metadata.Focused,
                         Modal = IsModal(element),
                         CenterX = bounds.Left + bounds.Width / 2,
                         CenterY = bounds.Top + bounds.Height / 2,
@@ -322,6 +343,48 @@ internal sealed class AgentBridge(TargetPolicy policy)
             throw new StaleCommandException($"Target vanished before input: {error.Message}");
         }
     }
+
+    private static CacheRequest CreateSnapshotCacheRequest()
+    {
+        var request = new CacheRequest
+        {
+            // Element scope refreshes only this element, never its descendants.
+            TreeScope = TreeScope.Element,
+            TreeFilter = Automation.ControlViewCondition,
+            AutomationElementMode = AutomationElementMode.Full,
+        };
+        request.Add(AutomationElement.AutomationIdProperty);
+        request.Add(AutomationElement.NameProperty);
+        request.Add(AutomationElement.BoundingRectangleProperty);
+        request.Add(AutomationElement.IsEnabledProperty);
+        request.Add(AutomationElement.IsOffscreenProperty);
+        request.Add(AutomationElement.ControlTypeProperty);
+        request.Add(AutomationElement.HasKeyboardFocusProperty);
+        return request;
+    }
+
+    private static SnapshotMetadata ReadMetadata(AutomationElement element, bool validateCache)
+    {
+        SnapshotMetadata cached = Metadata(element.Cached);
+        if (!validateCache) return cached;
+
+        // Opt-in on-device equivalence check. A changing live tree or a provider
+        // that does not honor the cache request aborts this diagnostic snapshot;
+        // production never silently substitutes one clock's values for another.
+        SnapshotMetadata current = Metadata(element.Current);
+        if (cached != current)
+            throw new InvalidOperationException("UI Automation cached/live metadata equivalence check failed");
+        return cached;
+    }
+
+    private static SnapshotMetadata Metadata(AutomationElement.AutomationElementInformation values) => new(
+        values.AutomationId ?? "",
+        values.Name ?? "",
+        values.BoundingRectangle,
+        values.IsEnabled,
+        values.IsOffscreen,
+        values.ControlType.ProgrammaticName,
+        values.HasKeyboardFocus);
 
     private static void EnqueueChildren(
         AutomationElement parent,

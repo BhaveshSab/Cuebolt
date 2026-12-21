@@ -94,6 +94,42 @@ test('runtime accumulates usage and exports retry/command/executor timing by req
   await runtime.stop();
 });
 
+test('runtime exports and preserves granular native IPC phase evidence', async () => {
+  const runtime = new AgentRuntime(config());
+  const internal = runtime as any;
+  const command: Command = {
+    id: 'gemini-ipc', type: 'click', target: '1', label: 'One', frameSensitive: true,
+    frameId: 1, uiVersion: 1, semanticHash: 'a'.repeat(64), intentRevision: 1,
+    intentAt: 100, frameAt: 100, completedAt: 110, requestId: 'request-ipc', origin: 'model', route: 'text',
+    timing: {
+      streamId: 'stream-ipc', requestId: 'request-ipc', commandIndex: 0, multiStep: true,
+      parsedAt: 110, executorReceivedAt: 110, nativeCallStartAt: 111,
+      nativeRequestSubmittedAt: 111, nativeHelperReceivedAt: 113,
+      nativeResponseSentAt: 120, nativeHostReceivedAt: 122, nativeCallReturnAt: 122,
+      ackSentAt: 120, executorAckAt: 123, nativeHostWriteMs: 1.5, nativeHelperDispatchMs: 6,
+      nativeRoundTripMs: 11, nativeTotalMs: 6,
+    },
+  };
+  internal.recordAction(command, true, 'acknowledged');
+  let action = runtime.getMetrics().actionTimings[0];
+  assert.equal(action.nativeRequestDeliveryMs, 2);
+  assert.equal(action.nativeResponseResidualMs, 2);
+  assert.equal(action.nativeHostWriteMs, 1.5);
+  assert.equal(action.nativeHelperDispatchMs, 6);
+  assert.equal(action.nativeRoundTripResidualMs, 5);
+
+  internal.rememberCommandTiming({
+    ...command.timing!, nativeRequestSubmittedAt: 999, nativeHelperReceivedAt: 999,
+    nativeResponseSentAt: 999, nativeHostReceivedAt: 999,
+    nativeRequestDeliveryMs: 0, nativeResponseResidualMs: 0,
+  });
+  action = runtime.getMetrics().actionTimings[0];
+  assert.equal(action.nativeRequestSubmittedAt, 111);
+  assert.equal(action.nativeRequestDeliveryMs, 2);
+  assert.equal(action.nativeResponseResidualMs, 2);
+  await runtime.stop();
+});
+
 test('late provider snapshots update action rows without regressing first timing observations', async () => {
   const runtime = new AgentRuntime(config());
   const internal = runtime as any;

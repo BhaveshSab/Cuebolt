@@ -45,6 +45,7 @@ const nativeTimingFields = [
   'queueDurationMs', 'approvalMs', 'hostPreNativeMs',
   'nativeSnapshotMs', 'nativeValidationMs', 'nativeSendInputMs', 'nativeTotalMs',
   'nativeRoundTripMs', 'nativeRoundTripResidualMs', 'hostResponseToAckMs', 'executorDurationMs',
+  'nativeHostWriteMs', 'nativeHelperDispatchMs', 'nativeRequestDeliveryMs', 'nativeResponseResidualMs',
 ];
 
 function diagnosticRoute(timing) {
@@ -199,8 +200,9 @@ const result = {
     'Frame transport samples are reported per file because cumulative exports cannot be pooled without double-counting.',
     'Input acknowledgement is not task success. Merge manual task-outcome and wrong-click labels before acceptance.',
     'nativePhaseAttribution counts show phase coverage. Missing/negative intervals are unknown, not zero; helper snapshot/validation/SendInput/total are Stopwatch measurements, while host phases use host timestamps or a monotonic round trip.',
-    'nativeRoundTripResidualMs = monotonic host round trip − helper totalMs. It approximately includes IPC, JSON serialization/write, and scheduling; it is not pure network time. hostPreNativeMs includes validation/approval/target resolution, and approvalMs is a subset rather than an additional term.',
-    'ackSentAt is helper-reported immediately before WriteAsync in the current source (older helpers may report SendInput completion); it is not proof of flush or host receipt. Use nativeCallReturnAt and executorAckAt for those distinct host boundaries.',
+    'nativeRoundTripResidualMs = monotonic host round trip − helper totalMs. It is a broad residual, not pure network time. hostPreNativeMs includes validation/approval/target resolution, and approvalMs is a subset rather than an additional term.',
+    'nativeRequestDeliveryMs = helper requestReceivedAt − host submittedAt; it includes host JSON serialization/write, pipe delivery, helper scheduling, and any wait behind an earlier helper request, but excludes idle time before host submission. nativeHelperDispatchMs is helper Stopwatch parse/dispatch time. nativeResponseResidualMs = host complete-line receipt − helper responseSentAt and includes response JSON serialization, WriteAsync, pipe delivery, and host scheduling. These same-machine wall-clock phases are diagnostic and are not flush proof or pure network measurements; invalid/reversed clocks remain unknown.',
+    'ackSentAt is helper-reported immediately before WriteAsync in the current source (older helpers may report SendInput completion); it is not proof of flush or host receipt. Use nativeHostReceivedAt, nativeCallReturnAt, and executorAckAt for distinct host boundaries.',
     'Phase attribution localizes fresh measurements only; it does not prove the cause of historical latency or justify removing safety fences.',
     'This summarizes concurrent evidence only; it does not supply the required same-model sequential baseline.',
     'Dry-run and unknown-mode files are always excluded and must never be used to claim real latency.',

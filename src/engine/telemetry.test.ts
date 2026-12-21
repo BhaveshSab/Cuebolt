@@ -90,6 +90,42 @@ test('native attribution preserves monotonic round trip and leaves inconsistent 
   }).nativeRoundTripResidualMs, undefined, 'negative source phases remain unknown');
 });
 
+test('native IPC diagnostics recompute same-machine wall phases and reject reversed clocks', () => {
+  const observed: CommandTiming = {
+    ...base(),
+    nativeRequestSubmittedAt: 100,
+    nativeHelperReceivedAt: 112,
+    nativeResponseSentAt: 120,
+    nativeHostReceivedAt: 135,
+    nativeRequestDeliveryMs: 999,
+    nativeResponseResidualMs: 999,
+    nativeHostWriteMs: 2,
+    nativeHelperDispatchMs: 5,
+  };
+  const merged = mergeCommandTiming(observed, {
+    ...base(),
+    nativeRequestSubmittedAt: 999,
+    nativeHelperReceivedAt: 999,
+    nativeResponseSentAt: 999,
+    nativeHostReceivedAt: 999,
+    nativeRequestDeliveryMs: 0,
+    nativeResponseResidualMs: 0,
+    nativeHostWriteMs: 999,
+  });
+  assert.equal(merged.nativeRequestDeliveryMs, 12);
+  assert.equal(merged.nativeResponseResidualMs, 15);
+  assert.equal(merged.nativeHostWriteMs, 2, 'monotonic host evidence is first-write wins');
+  assert.equal(merged.nativeHelperDispatchMs, 5);
+  assert.equal(mergeCommandTiming(undefined, {
+    ...base(), nativeRequestSubmittedAt: 100, nativeHelperReceivedAt: 90,
+    nativeResponseSentAt: 100, nativeHostReceivedAt: 90,
+  }).nativeRequestDeliveryMs, undefined);
+  assert.equal(mergeCommandTiming(undefined, {
+    ...base(), nativeRequestSubmittedAt: 100, nativeHelperReceivedAt: 90,
+    nativeResponseSentAt: 100, nativeHostReceivedAt: 90,
+  }).nativeResponseResidualMs, undefined);
+});
+
 test('timing merge clears derived values when their source timestamps are absent', () => {
   const merged = mergeCommandTiming(
     { ...base(), queueDurationMs: 999, executorDurationMs: 999, deltaBeforeStreamEndMs: 999 },

@@ -45,12 +45,16 @@ test('diagnostics summary preserves native phase coverage, percentiles, and expo
     nativeSnapshotMs: 5, nativeValidationMs: 6, nativeSendInputMs: 0.5,
     nativeTotalMs: 12, nativeRoundTripMs: 20, nativeRoundTripResidualMs: 8,
     hostResponseToAckMs: 1, executorDurationMs: 25,
+    nativeHostWriteMs: 1, nativeHelperDispatchMs: 7,
+    nativeRequestDeliveryMs: 2, nativeResponseResidualMs: 3,
   });
   const second = action('request-B-command-1', 2000, 200, {
     queueDurationMs: 4, approvalMs: 6, hostPreNativeMs: 8,
     nativeSnapshotMs: 15, nativeValidationMs: 10, nativeSendInputMs: 1,
     nativeTotalMs: 20, nativeRoundTripMs: 40, nativeRoundTripResidualMs: 20,
     hostResponseToAckMs: 2, executorDurationMs: 45,
+    nativeHostWriteMs: 2, nativeHelperDispatchMs: 9,
+    nativeRequestDeliveryMs: 4, nativeResponseResidualMs: 6,
   });
   const unphased = action('request-C-command-1', 3000, 300, { nativeRoundTripResidualMs: -4 });
   writeFileSync(join(directory, 'a.json'), JSON.stringify(payload([first])));
@@ -75,7 +79,16 @@ test('diagnostics summary preserves native phase coverage, percentiles, and expo
   assert.equal(result.nativePhaseAttribution.hostResponseToAckMs.count, 2);
   assert.equal(result.nativePhaseAttribution.approvalMs.p50Ms, 3);
   assert.equal(result.nativePhaseAttribution.executorDurationMs.p95Ms, 45);
+  assert.deepEqual(result.nativePhaseAttribution.nativeRequestDeliveryMs, {
+    count: 2, minMs: 2, p50Ms: 2, p95Ms: 4, p99Ms: 4, maxMs: 4,
+  });
+  assert.deepEqual(result.nativePhaseAttribution.nativeResponseResidualMs, {
+    count: 2, minMs: 3, p50Ms: 3, p95Ms: 6, p99Ms: 6, maxMs: 6,
+  });
+  assert.equal(result.nativePhaseAttribution.nativeHostWriteMs.p95Ms, 2);
+  assert.equal(result.nativePhaseAttribution.nativeHelperDispatchMs.p95Ms, 9);
   assert.ok(result.notes.some((note) => note.includes('not pure network time')));
+  assert.ok(result.notes.some((note) => note.includes('excludes idle time before host submission')));
   assert.ok(result.notes.some((note) => note.includes('not proof of flush or host receipt')));
   assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')), result);
 });

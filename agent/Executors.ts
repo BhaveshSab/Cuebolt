@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { delay, monotonicNow } from '../src/engine/async';
 import type { Command, Executor, ScreenFrame, ScreenScene, UiElement } from '../src/engine/types';
 import { normalizedMetadata, uiaIdentity } from '../src/engine/perception';
+import { measureElapsed, type CommandTiming } from '../src/engine/telemetry';
 
 export interface NativeSnapshot {
   semanticHash: string;
@@ -42,12 +43,16 @@ export interface WindowsNativeExecutorOptions {
   fullUiaTree?: boolean;
   /** Test/diagnostic clock seam; production defaults to the shared monotonic clock. */
   monotonicNow?: () => number;
+  /** Runs after the in-flight input count falls, including failed requests. */
+  onNativeInputSettled?: () => void;
 }
 
 interface PendingRequest {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** Click-only diagnostics; snapshot/capture traffic does not need command rows. */
+  timing?: CommandTiming;
 }
 
 /** JSON-lines bridge to the trusted Windows UI Automation / input process. */
@@ -117,11 +122,15 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       this.inputBuffer = this.inputBuffer.slice(newline + 1);
       if (line) {
         try {
+          // Receipt is recorded when the complete response line reaches the host,
+          // before JSON parsing or promise callbacks add more host-side delay.
+          const receivedAt = Date.now();
           const message = JSON.parse(line);
           if (message.id && this.pending.has(message.id)) {
             const pending = this.pending.get(message.id)!;
             this.pending.delete(message.id);
             clearTimeout(pending.timer);
+            if (pending.timing) recordNativeResponseTiming(pending.timing, message, receivedAt);
             if (message.ok === false) {
               const error = new Error(String(message.error ?? 'Native agent request failed').slice(0, 500));
               if (message.stale === true) error.name = 'StaleCommandError';
@@ -136,17 +145,33 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
     }
   }
 
-  private request<T>(type: string, payload: Record<string, unknown>, timeoutMs = 5000): Promise<T> {
+  private request<T>(
+    type: string,
+    payload: Record<string, unknown>,
+    timeoutMs = 5000,
+    timing?: CommandTiming,
+  ): Promise<T> {
     const child = this.ensureChild();
     const id = `req-${++this.sequence}`;
+    // This wall timestamp is submitted to the same-machine helper immediately
+    // before host JSON serialization/write, so idle time between requests is not
+    // mislabeled as helper queueing. The helper may be busy with an earlier request.
+    const submittedAt = Date.now();
+    if (timing) timing.nativeRequestSubmittedAt = submittedAt;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         // A late response must not be mistaken for a failed action. Kill the helper
         // so a timed-out click cannot remain queued inside the native process.
         this.fail(new Error(`Native ${type} request timed out`));
       }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      child.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`, (error) => {
+      this.pending.set(id, { resolve, reject, timer, timing });
+      const line = `${JSON.stringify({ id, type, ...payload, submittedAt })}\n`;
+      const writeStartedMonotonic = this.monotonicClock();
+      child.stdin.write(line, (error) => {
+        if (timing) {
+          const writeMs = this.monotonicClock() - writeStartedMonotonic;
+          timing.nativeHostWriteMs = Number.isFinite(writeMs) && writeMs >= 0 ? writeMs : undefined;
+        }
         if (error) {
           clearTimeout(timer);
           this.pending.delete(id);
@@ -324,7 +349,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
           : (target.id === uiaIdentity(target) ? undefined : target.id),
         expectedHash: command.semanticHash,
         fullUia: this.options.fullUiaTree === true,
-      }, 10_000);
+      }, 10_000, command.timing);
       const nativeReturnedAt = Date.now();
       const nativeReturnedMonotonic = this.monotonicClock();
       if (command.timing) {
@@ -356,6 +381,7 @@ export class WindowsNativeExecutor implements Executor, NativeSnapshotProvider {
       this.onAction(command, true, `Native input acknowledged at ${response.x},${response.y}; application result not yet verified`);
     } finally {
       this.activeNativeClicks -= 1;
+      this.options.onNativeInputSettled?.();
     }
   }
 
@@ -411,6 +437,23 @@ export class DryRunExecutor implements Executor, NativeSnapshotProvider {
   }
 
   close(): void {}
+}
+
+function recordNativeResponseTiming(timing: CommandTiming, message: any, receivedAt: number): void {
+  // Optional protocol-v1 fields: older helpers leave every new phase unknown.
+  // Explicit malformed values never fall back to zero or a legacy timestamp.
+  timing.nativeHelperReceivedAt = optionalNonnegativeFinite(message.requestReceivedAt);
+  timing.nativeHelperDispatchMs = optionalNonnegativeFinite(message.dispatchMs);
+  timing.nativeResponseSentAt = optionalNonnegativeFinite(message.responseSentAt);
+  timing.nativeHostReceivedAt = receivedAt;
+  timing.nativeRequestDeliveryMs = measureElapsed(
+    timing.nativeRequestSubmittedAt,
+    timing.nativeHelperReceivedAt,
+  );
+  timing.nativeResponseResidualMs = measureElapsed(
+    timing.nativeResponseSentAt,
+    receivedAt,
+  );
 }
 
 function normalizeKind(kind: unknown, controlType: unknown): UiElement['kind'] {

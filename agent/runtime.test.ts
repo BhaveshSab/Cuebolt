@@ -314,6 +314,67 @@ test('a poll completing after acknowledgement is stale and queues behind post-ac
   }
 });
 
+test('completion-chained polling never overlaps a read and resumes after an action barrier', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const first = deferred<NativeSnapshot>();
+  const second = deferred<NativeSnapshot>();
+  let snapshotCalls = 0;
+  internal.running = true;
+  internal.nativeSnapshot = snapshot(hashA);
+  internal.config.gemini.nativePollIntervalMs = 20;
+  internal.engine = {
+    pushFrame: () => undefined,
+    getSnapshot: () => ({ frame: null, intent: null }),
+    stop: async () => undefined,
+  };
+  internal.executor = {
+    snapshot: () => {
+      snapshotCalls += 1;
+      return snapshotCalls === 1 ? first.promise : second.promise;
+    },
+    close: () => undefined,
+  };
+  const waitFor = async (predicate: () => boolean) => {
+    for (let attempt = 0; attempt < 50 && !predicate(); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.equal(predicate(), true, 'condition did not arrive before the test timeout');
+  };
+  const command = click(hashA);
+  try {
+    const generation = internal.lifecycleGeneration;
+    internal.scheduleNativePoll(generation, true);
+    await waitFor(() => snapshotCalls === 1);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(snapshotCalls, 1, 'an interval must not start a second read while the first is pending');
+
+    internal.holdNativeAction(command);
+    first.resolve(snapshot(hashB, false, 'Stale action-time poll'));
+    await waitFor(() => !internal.nativeSnapshotBusy);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(internal.nativeSnapshot.semanticHash, hashA, 'the in-flight pre-action read remains stale');
+    assert.equal(snapshotCalls, 1);
+    assert.equal(internal.nativePoll, null, 'no new timer is armed while the action barrier is held');
+
+    internal.settleNativeAction(command);
+    await waitFor(() => snapshotCalls === 2);
+    assert.equal(internal.nativePoll, null, 'the completion-chained read owns the next schedule');
+    second.resolve(snapshot(hashC, false, 'Fresh post-action poll'));
+    await waitFor(() => internal.nativeSnapshot.semanticHash === hashC);
+    await runtime.stop();
+    assert.equal(internal.nativePoll, null);
+    const stoppedCalls = snapshotCalls;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(snapshotCalls, stoppedCalls, 'stop cancels the pending timeout and invalidates callbacks');
+  } finally {
+    internal.settleNativeAction(command);
+    first.resolve(snapshot(hashB));
+    second.resolve(snapshot(hashC));
+    await runtime.stop();
+  }
+});
+
 test('runtime metrics omit frame media before control-channel JSON serialization', async () => {
   const runtime = new AgentRuntime(dryRunConfig());
   const internal = runtime as any;

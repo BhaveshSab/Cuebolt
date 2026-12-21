@@ -37,6 +37,19 @@ export interface CommandTiming {
   nativeTotalMs?: number;
   /** Monotonic host request/response round trip; wall timestamps are for correlation. */
   nativeRoundTripMs?: number;
+  /** Same-machine wall-clock boundaries for optional helper IPC diagnostics. */
+  nativeRequestSubmittedAt?: number;
+  nativeHelperReceivedAt?: number;
+  nativeResponseSentAt?: number;
+  nativeHostReceivedAt?: number;
+  /** Monotonic host stdin write callback duration; not helper receipt or flush proof. */
+  nativeHostWriteMs?: number;
+  /** Helper Stopwatch parse/dispatch duration, excluding response serialization/write. */
+  nativeHelperDispatchMs?: number;
+  /** Helper read − host submit; includes host serialization/write, pipe delivery, and helper queueing. */
+  nativeRequestDeliveryMs?: number;
+  /** Host receipt − helper pre-write timestamp; includes serialization/write/IPC/scheduling. */
+  nativeResponseResidualMs?: number;
   invalidatedAt?: number;
   invalidationReason?: string;
 }
@@ -165,6 +178,14 @@ export function mergeCommandTiming(previous: CommandTiming | undefined, next: Co
     }
   }
   merged.queueDurationMs = measureElapsed(merged.dispatchedAt, merged.executorStartedAt);
+  merged.nativeRequestDeliveryMs = measureElapsed(
+    merged.nativeRequestSubmittedAt,
+    merged.nativeHelperReceivedAt,
+  );
+  merged.nativeResponseResidualMs = measureElapsed(
+    merged.nativeResponseSentAt,
+    merged.nativeHostReceivedAt,
+  );
   // Never substitute wall-clock timestamps for the executor's monotonic
   // duration. An older/incomplete snapshot leaves this measurement unknown;
   // a later real monotonic observation can still fill the missing field.

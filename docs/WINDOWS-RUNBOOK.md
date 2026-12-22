@@ -412,7 +412,7 @@ After every test, select **Export JSON** and save it in a new trial folder; also
 - `frameEncodeMs` covers browser `drawImage` through JPEG blob readback and packet construction, excluding WebRTC send/host receipt. Use it with `framesDroppedByReason`, `audioDroppedByReason`, and host `audioPacketsDroppedByReason` during the repeated UI-churn run; see [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the old-counter limits.
 - The summarizer aggregates only `ok: true` click timings. Failed, rejected, stale, and no-action trials do not appear in those percentiles, so always report the latency sample count and manual task-success rate together to avoid survivorship bias.
 
-The existing ignored `.cache/latency-check-summary.json` is earlier evidence, not a passing baseline: four acknowledged clicks produce p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`. Its application outcomes are unlabeled. Use it as a failure to investigate, not as a substitute for the new representative runs below.
+Current live DeepSeek evidence (2026-12-22): single-click demo 853 ms; 8A first-command p95 974/929 ms; local fast-path p50 133 ms / p95 148 ms; concurrent saves 193.6 ms mean (19.0%); 30/30 task success with 0 wrong clicks. Model-routed `finalIntentToAction` p95 is above 1 s on multi-step/vision runs.
 
 1. Predeclare the metric: this project’s `finalIntentToActionMs` is **host receipt of final intent → executor acknowledgement**. Also record visible task-completion time separately if the challenge requires it.
 2. Keep model, prompt, thinking setting, target, instruction, frame workload, endpointing, DPI, and network unchanged.

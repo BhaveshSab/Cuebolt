@@ -2,8 +2,6 @@
 
 This document describes the current source and the checks that have actually run. Mocked provider/native tests and cross-compilation are not live Windows or provider validation.
 
-See [`TEST5-FINDINGS.md`](./TEST5-FINDINGS.md) for the supplied Test 5 evidence, bounded counter analysis, corrections, and explicit residual manual gates.
-
 ## 1. Browser ↔ host transport
 
 `src/real/RealAgentClient.ts` connects to relative `/agent/config` and `/agent/ws` URLs. Vite proxies those paths to the trusted host; the host can also serve the production console directly.

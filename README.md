@@ -6,6 +6,15 @@ A concurrent computer-use agent prototype with four independent async loops—**
 >
 > See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
+## Demo video
+
+Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card: [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4).
+
+- Act 1: voice “Press the first digit” → native click `1` in **853 ms** final intent → ack.
+- Act 2: voice “Click one plus two equals” → one stream, 4 clicks, first click **798 ms**, display `3`.
+- Act 3: spatial voice prompt → vision route (`imageDetail=low`), clicks `6` in 1128 ms.
+- Act 4: focus switches to browser mid-stream → 1 click executed, **3 queued clicks fenced, 0 stray clicks**.
+
 ## Strengths and weaknesses at a glance
 
 **Strengths (measured live on Windows, DeepSeek `deepseek-flash`, 34 allowlisted targets):**

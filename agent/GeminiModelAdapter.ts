@@ -670,9 +670,14 @@ MULTI-STEP OUTPUT CONTRACT: Each line is exactly one complete flat JSON command 
     const officialVertex = isOfficialVertexHostname(hostname);
     if (officialVertex) {
       if (!this.options.vertexProject) throw new Error('GEMINI_VERTEX_PROJECT is required for the official Vertex endpoint');
-      const location = (this.options.vertexLocation ?? vertexLocationFromHostname(hostname) ?? 'global').toLowerCase();
+      const hostnameLocation = vertexLocationFromHostname(hostname);
+      const configuredLocation = this.options.vertexLocation?.toLowerCase();
+      const location = (configuredLocation ?? hostnameLocation ?? 'global').toLowerCase();
       if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(location)) {
         throw new Error('GEMINI_VERTEX_LOCATION must be a valid Vertex location id');
+      }
+      if (hostnameLocation && configuredLocation && hostnameLocation !== configuredLocation) {
+        throw new Error(`GEMINI_VERTEX_LOCATION=${configuredLocation} conflicts with GEMINI_BASE_URL region ${hostnameLocation}`);
       }
       return new URL(`${baseUrl}/v1/projects/${encodeURIComponent(this.options.vertexProject)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`);
     }

@@ -354,6 +354,15 @@ test('Vertex regional URL, publisher path, auth, and Priority headers stay on of
     captureGeminiRequest({ baseUrl: 'https://example.invalid', priorityPayGo: true }),
     /supported only by the official Vertex endpoint/,
   );
+  await assert.rejects(
+    captureGeminiRequest({
+      apiKey: '', accessToken: 'oauth-token',
+      baseUrl: 'https://asia-south1-aiplatform.googleapis.com',
+      vertexProject: 'example-project', vertexLocation: 'us-central1',
+    }),
+    /conflicts with GEMINI_BASE_URL region asia-south1/,
+    'a regional hostname and conflicting explicit location must never be combined',
+  );
 });
 
 test('Gemini overrides never combine thinkingLevel with thinkingBudget', async () => {

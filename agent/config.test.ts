@@ -65,6 +65,9 @@ test('unset or blank Gemini output tokens defer to the model adapter', () => {
 test('Vertex config uses documented global, multi-region, and standard regional hosts', () => {
   isolatedEnv(() => {
     process.env.GEMINI_VERTEX_PROJECT = 'example-project';
+    process.env.GEMINI_VERTEX_LOCATION = 'asia-south1';
+    assert.equal(loadConfig().gemini.baseUrl, 'https://asia-south1-aiplatform.googleapis.com');
+    assert.equal(loadConfig().gemini.vertexLocation, 'asia-south1');
     process.env.GEMINI_VERTEX_LOCATION = 'us-central1';
     assert.equal(loadConfig().gemini.baseUrl, 'https://us-central1-aiplatform.googleapis.com');
     assert.equal(loadConfig().gemini.vertexLocation, 'us-central1');

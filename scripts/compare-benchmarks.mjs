@@ -19,26 +19,84 @@ function tokens(run) {
   return finite(run?.usage?.totalTokens ?? run?.usage?.totalTokenCount);
 }
 
-export function summarize(runs) {
-  const values = runs.map((run) => finite(run.firstActionMs)).filter((value) => value !== null).sort((a, b) => a - b);
-  const totalTokens = runs.reduce((sum, run) => sum + (tokens(run) ?? 0), 0);
+function metricValue(run, metric) {
+  if (metric === 'timeToFirstCommandMs') return finite(run.timeToFirstCommandMs);
+  // Read legacy artifacts, but never replace a present invalid/new null field
+  // with the old alias and thereby manufacture coverage.
+  return finite(Object.prototype.hasOwnProperty.call(run, 'finalIntentToActionMs') ? run.finalIntentToActionMs : run.firstActionMs);
+}
+
+function completePlannedTrials(runs, plannedTrials) {
+  if (runs.length !== plannedTrials) return false;
+  const ids = new Set(runs.map((run) => run.trial));
+  return ids.size === plannedTrials && runs.every((run) => Number.isInteger(run.trial) && run.trial >= 0 && run.trial < plannedTrials);
+}
+
+function unverifiedPlannedOutcomes(runs, plannedTrials) {
+  const byTrial = new Map();
+  for (const run of runs) {
+    if (Number.isInteger(run.trial) && run.trial >= 0 && run.trial < plannedTrials && !byTrial.has(run.trial)) {
+      byTrial.set(run.trial, run);
+    }
+  }
+  let count = 0;
+  for (let trial = 0; trial < plannedTrials; trial += 1) {
+    const run = byTrial.get(trial);
+    if (!run || run.taskComplete === null || run.taskComplete === undefined) count += 1;
+  }
+  return count;
+}
+
+export function summarizeMetric(runs, plannedTrials, metric) {
+  if (!Number.isInteger(plannedTrials) || plannedTrials < 0) throw new Error('iterations must be a nonnegative integer');
+  const values = runs.map((run) => metricValue(run, metric)).filter((value) => value !== null).sort((a, b) => a - b);
+  const completeCoverage = completePlannedTrials(runs, plannedTrials) && values.length === plannedTrials;
+  const emptyPlan = plannedTrials === 0 && runs.length === 0;
+  const percentileCoverage = emptyPlan ? 'empty' : values.length === 0 ? 'unavailable' : completeCoverage ? 'complete' : 'partial';
   const p95Ms = percentile(values, 95);
-  const latencyGatePassed = runs.length === 0 ? null :
-    values.length !== runs.length ? false : p95Ms !== null && p95Ms < 1000;
+  const under1sPassRate = plannedTrials ? values.filter((value) => value < 1000).length / plannedTrials : null;
   return {
-    trials: runs.length,
-    validLatencySamples: values.length,
+    plannedTrials,
+    validSamples: values.length,
     meanMs: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
-    medianMs: percentile(values, 50),
+    p50Ms: percentile(values, 50),
     p95Ms,
-    latencyGatePassed,
-    under1sPassRate: runs.length ? values.filter((value) => value < 1000).length / runs.length : null,
+    under1sPassRate,
+    under1sPercentage: under1sPassRate === null ? null : under1sPassRate * 100,
+    completeCoverage,
+    /** Descriptive percentiles never substitute for planned-trial coverage. */
+    percentileCoverage,
+    gatePassed: emptyPlan ? null : !completeCoverage ? false : p95Ms !== null && p95Ms < 1000,
+  };
+}
+
+export function summarize(runs, plannedTrials = runs.length, cohort = { declaredBucket: null, homogeneous: false }) {
+  if (!Number.isInteger(plannedTrials) || plannedTrials < 0) throw new Error('iterations must be a nonnegative integer');
+  const timeToFirstCommand = summarizeMetric(runs, plannedTrials, 'timeToFirstCommandMs');
+  const finalIntentToAction = summarizeMetric(runs, plannedTrials, 'finalIntentToActionMs');
+  const totalTokens = runs.reduce((sum, run) => sum + (tokens(run) ?? 0), 0);
+  const coverage = completePlannedTrials(runs, plannedTrials);
+  const emptyPlan = plannedTrials === 0 && runs.length === 0;
+  const cohortGatePassed = emptyPlan ? null : coverage && cohort.declaredBucket != null && cohort.homogeneous === true;
+  return {
+    timeToFirstCommand,
+    finalIntentToAction,
+    cohortGatePassed,
+    subSecondGatePassed: emptyPlan ? null : cohortGatePassed === true && timeToFirstCommand.gatePassed === true && finalIntentToAction.gatePassed === true,
+    trials: runs.length,
+    plannedTrials,
+    validLatencySamples: finalIntentToAction.validSamples,
+    meanMs: finalIntentToAction.meanMs,
+    medianMs: finalIntentToAction.p50Ms,
+    p95Ms: finalIntentToAction.p95Ms,
+    latencyGatePassed: finalIntentToAction.gatePassed,
+    under1sPassRate: finalIntentToAction.under1sPassRate,
     totalTokens,
-    usageComplete: runs.length > 0 && runs.every((run) => tokens(run) !== null),
+    usageComplete: plannedTrials > 0 && coverage && runs.every((run) => tokens(run) !== null),
     successfulClicks: runs.reduce((sum, run) => sum + (Number(run.successfulClicks) || 0), 0),
     acknowledgedStepsCompleteTrials: runs.filter((run) => run.acknowledgedStepsComplete === true).length,
     taskCompleteTrials: runs.filter((run) => run.taskComplete === true).length,
-    outcomeUnverifiedTrials: runs.filter((run) => run.taskComplete === null || run.taskComplete === undefined).length,
+    outcomeUnverifiedTrials: unverifiedPlannedOutcomes(runs, plannedTrials),
   };
 }
 
@@ -63,15 +121,40 @@ function percent(value) {
   return value === null || value === undefined ? '—' : `${number(value * 100)}%`;
 }
 
+function sampleLabel(label, ...summaries) {
+  return summaries.some((summary) => summary.percentileCoverage === 'partial') ? `${label} (partial coverage)` : label;
+}
+
+function sampleMs(value, summary) {
+  const text = ms(value);
+  return summary.percentileCoverage === 'partial'
+    ? `${text} (partial ${summary.validSamples}/${summary.plannedTrials} valid/planned)`
+    : text;
+}
+
 function latencyGateText(summary) {
   if (summary.latencyGatePassed === null) return 'UNKNOWN (no trials)';
   if (summary.latencyGatePassed) return 'PASS';
-  return `FAIL (${summary.validLatencySamples}/${summary.trials} samples; p95 ${ms(summary.p95Ms)})`;
+  return `FAIL (${summary.validLatencySamples}/${summary.plannedTrials} planned samples; p95 ${ms(summary.p95Ms)})`;
 }
 
 function savingText(value) {
   if (value.ms === null) return '—';
   return `${number(value.ms)} ms / ${value.percent === null ? '—' : `${number(value.percent)}%`}`;
+}
+
+function validateTrialIds(runs, plannedTrials, name, label) {
+  if (runs.length > plannedTrials) {
+    throw new Error(`${name} contains ${runs.length} ${label} runs for ${plannedTrials} planned trials; extra runs are not allowed`);
+  }
+  const seen = new Set();
+  for (const run of runs) {
+    if (!Number.isInteger(run.trial) || run.trial < 0 || run.trial >= plannedTrials) {
+      throw new Error(`${name} ${label} run has invalid trial ID ${run.trial}; expected an integer in 0..${plannedTrials - 1}`);
+    }
+    if (seen.has(run.trial)) throw new Error(`${name} ${label} runs contain duplicate trial ID ${run.trial}`);
+    seen.add(run.trial);
+  }
 }
 
 function validatePair(sequential, concurrent) {
@@ -81,11 +164,16 @@ function validatePair(sequential, concurrent) {
   if (sequential.mode !== 'sequential' || concurrent.mode !== 'concurrent') {
     throw new Error('Input order must be sequential JSON followed by concurrent JSON');
   }
-  const fields = ['model', 'instruction', 'targetTitle', 'multiStep', 'mediaIncluded', 'captureMedia', 'fullUiaTree', 'require34', 'expectedSteps', 'iterations'];
+  const fields = ['model', 'instruction', 'targetTitle', 'multiStep', 'mediaIncluded', 'captureMedia', 'fullUiaTree', 'require34', 'expectedSteps', 'iterations', 'warmupIterations', 'latencyBucket', 'metricDefinitions'];
   for (const field of fields) {
     if (JSON.stringify(sequential[field]) !== JSON.stringify(concurrent[field])) {
       throw new Error(`Benchmark configuration mismatch for ${field}; rerun both modes with identical settings`);
     }
+  }
+  // Null/undefined are equivalent only for legacy artifacts that predate the
+  // endpoint report. Two different reported endpoints must never be paired.
+  if (JSON.stringify(sequential.endpoint ?? null) !== JSON.stringify(concurrent.endpoint ?? null)) {
+    throw new Error('Benchmark configuration mismatch for endpoint; rerun both modes against the identical host and region');
   }
   if (sequential.model !== EXPECTED_MODEL || concurrent.model !== EXPECTED_MODEL) {
     throw new Error(`The real comparison requires exactly ${EXPECTED_MODEL}`);
@@ -111,7 +199,61 @@ function validatePair(sequential, concurrent) {
   }
   if (!Array.isArray(sequential.runs) || !Array.isArray(concurrent.runs)) throw new Error('Both files require raw runs arrays');
   for (const [name, payload] of [['sequential', sequential], ['concurrent', concurrent]]) {
+    if (!Number.isInteger(payload.iterations) || payload.iterations < 0) {
+      throw new Error(`${name} iterations must be a nonnegative integer`);
+    }
+    if (payload.iterations === 0 && payload.runs.length > 0) {
+      throw new Error(`${name} declares zero planned trials but contains measured runs`);
+    }
+    validateTrialIds(payload.runs, payload.iterations, name, 'measured');
+    if (payload.warmupIterations !== undefined && (!Number.isInteger(payload.warmupIterations) || payload.warmupIterations < 0)) {
+      throw new Error(`${name} warmupIterations must be a nonnegative integer`);
+    }
+    if (payload.warmupRuns !== undefined && !Array.isArray(payload.warmupRuns)) {
+      throw new Error(`${name} warmupRuns must be an array when present`);
+    }
+    if ((payload.warmupIterations ?? 0) === 0 && (payload.warmupRuns?.length ?? 0) > 0) {
+      throw new Error(`${name} declares zero warm-ups but contains warm-up runs`);
+    }
+    validateTrialIds(payload.warmupRuns ?? [], payload.warmupIterations ?? 0, name, 'warm-up');
+    for (const run of payload.warmupRuns ?? []) {
+      if (run.phase !== 'warmup') throw new Error(`${name} warmupRuns contains a run without phase=warmup`);
+      if (payload.taskSuccessVerified === false && run.taskComplete !== null && run.taskComplete !== undefined) {
+        throw new Error(`${name} warm-up run ${run.trial} claims an outcome while taskSuccessVerified=false`);
+      }
+    }
+    if (payload.latencyBucket != null && !['model-text', 'model-vision'].includes(payload.latencyBucket)) {
+      throw new Error(`${name} has an invalid latencyBucket`);
+    }
     for (const run of payload.runs) {
+      if (run.phase !== undefined && run.phase !== 'measured') {
+        throw new Error(`${name} measured runs contain a ${run.phase} phase; warm-ups must remain in warmupRuns`);
+      }
+      for (const origin of run.observedOrigins ?? []) {
+        if (origin !== 'model') throw new Error(`${name} run ${run.trial} mixes unsupported origin=${origin} into the real model benchmark`);
+      }
+      for (const action of run.actions ?? []) {
+        if (action.origin != null && action.origin !== 'model') {
+          throw new Error(`${name} run ${run.trial} mixes unsupported command origin=${action.origin} into the real model benchmark`);
+        }
+      }
+      if (payload.latencyBucket != null) {
+        const expectedRoute = payload.latencyBucket === 'model-text' ? 'text' : 'vision';
+        const expectedMedia = payload.latencyBucket === 'model-vision';
+        for (const request of run.providerRequests ?? []) {
+          if (request.route !== expectedRoute || request.mediaIncluded !== expectedMedia) {
+            throw new Error(`${name} run ${run.trial} mixes provider route/media evidence into ${payload.latencyBucket}`);
+          }
+        }
+        for (const action of run.actions ?? []) {
+          if (action.origin !== 'model' || action.route !== expectedRoute) {
+            throw new Error(`${name} run ${run.trial} mixes command origin/route into ${payload.latencyBucket}`);
+          }
+        }
+        for (const route of run.observedRoutes ?? []) {
+          if (route !== expectedRoute) throw new Error(`${name} run ${run.trial} mixes route=${route} into ${payload.latencyBucket}`);
+        }
+      }
       if (payload.taskSuccessVerified === false && run.taskComplete !== null && run.taskComplete !== undefined) {
         throw new Error(`${name} run ${run.trial} claims an outcome while the artifact declares taskSuccessVerified=false`);
       }
@@ -122,15 +264,34 @@ function validatePair(sequential, concurrent) {
   }
 }
 
+function cohortInput(payload) {
+  const declaredBucket = payload.latencyBucket ?? null;
+  if (declaredBucket === null) return { declaredBucket, homogeneous: false };
+  const expectedRoute = declaredBucket === 'model-text' ? 'text' : 'vision';
+  const expectedMedia = declaredBucket === 'model-vision';
+  const homogeneous = payload.runs.length > 0 && payload.runs.every((run) => {
+    const origins = run.observedOrigins ?? [];
+    const routes = run.observedRoutes ?? [];
+    const requests = run.providerRequests ?? [];
+    const actions = run.actions ?? [];
+    return origins.length > 0 && origins.every((origin) => origin === 'model') &&
+      routes.length > 0 && routes.every((route) => route === expectedRoute) &&
+      requests.length > 0 && requests.every((request) => request.route === expectedRoute && request.mediaIncluded === expectedMedia) &&
+      actions.some((action) => action.ok === true && action.type === 'click' && action.origin === 'model' && action.route === expectedRoute) &&
+      actions.every((action) => action.origin === 'model' && action.route === expectedRoute);
+  });
+  return { declaredBucket, homogeneous };
+}
+
 export function compareBenchmarkPayloads(sequential, concurrent) {
   validatePair(sequential, concurrent);
-  const sequentialSummary = summarize(sequential.runs);
-  const concurrentSummary = summarize(concurrent.runs);
+  const sequentialSummary = summarize(sequential.runs, sequential.iterations, cohortInput(sequential));
+  const concurrentSummary = summarize(concurrent.runs, concurrent.iterations, cohortInput(concurrent));
   const concurrentByTrial = new Map(concurrent.runs.map((run) => [run.trial, run]));
   const paired = sequential.runs.flatMap((run) => {
     const other = concurrentByTrial.get(run.trial);
-    const left = finite(run.firstActionMs);
-    const right = finite(other?.firstActionMs);
+    const left = metricValue(run, 'finalIntentToActionMs');
+    const right = other ? metricValue(other, 'finalIntentToActionMs') : null;
     return left !== null && right !== null ? [{ trial: run.trial, sequentialMs: left, concurrentMs: right, savedMs: left - right }] : [];
   });
   const pairedMeanSavedMs = paired.length ? paired.reduce((sum, pair) => sum + pair.savedMs, 0) / paired.length : null;
@@ -148,13 +309,19 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     : null;
   const tokenDelta = sequentialSummary.totalTokens - concurrentSummary.totalTokens;
   const usageDeltaExact = sequentialSummary.usageComplete && concurrentSummary.usageComplete;
+  const ttfcPassRateDelta = sequentialSummary.timeToFirstCommand.under1sPassRate !== null && concurrentSummary.timeToFirstCommand.under1sPassRate !== null
+    ? (concurrentSummary.timeToFirstCommand.under1sPassRate - sequentialSummary.timeToFirstCommand.under1sPassRate) * 100
+    : null;
   const rows = [
-    `| Mean first-action latency | ${ms(sequentialSummary.meanMs)} | ${ms(concurrentSummary.meanMs)} | ${savingText(savings.mean)} |`,
-    `| Median (p50) first-action latency | ${ms(sequentialSummary.medianMs)} | ${ms(concurrentSummary.medianMs)} | ${savingText(savings.median)} |`,
-    `| p95 first-action latency | ${ms(sequentialSummary.p95Ms)} | ${ms(concurrentSummary.p95Ms)} | ${savingText(savings.p95)} |`,
+    `| ${sampleLabel('p50 timeToFirstCommandMs', sequentialSummary.timeToFirstCommand, concurrentSummary.timeToFirstCommand)} | ${sampleMs(sequentialSummary.timeToFirstCommand.p50Ms, sequentialSummary.timeToFirstCommand)} | ${sampleMs(concurrentSummary.timeToFirstCommand.p50Ms, concurrentSummary.timeToFirstCommand)} | ${savingText(saving(sequentialSummary.timeToFirstCommand.p50Ms, concurrentSummary.timeToFirstCommand.p50Ms))} |`,
+    `| ${sampleLabel('p95 timeToFirstCommandMs', sequentialSummary.timeToFirstCommand, concurrentSummary.timeToFirstCommand)} | ${sampleMs(sequentialSummary.timeToFirstCommand.p95Ms, sequentialSummary.timeToFirstCommand)} | ${sampleMs(concurrentSummary.timeToFirstCommand.p95Ms, concurrentSummary.timeToFirstCommand)} | ${savingText(saving(sequentialSummary.timeToFirstCommand.p95Ms, concurrentSummary.timeToFirstCommand.p95Ms))} |`,
+    `| <1 s timeToFirstCommandMs pass rate | ${percent(sequentialSummary.timeToFirstCommand.under1sPassRate)} | ${percent(concurrentSummary.timeToFirstCommand.under1sPassRate)} | ${ttfcPassRateDelta === null ? '—' : `${number(ttfcPassRateDelta)} percentage points`} |`,
+    `| ${sampleLabel('Mean finalIntentToActionMs', sequentialSummary.finalIntentToAction, concurrentSummary.finalIntentToAction)} | ${sampleMs(sequentialSummary.meanMs, sequentialSummary.finalIntentToAction)} | ${sampleMs(concurrentSummary.meanMs, concurrentSummary.finalIntentToAction)} | ${savingText(savings.mean)} |`,
+    `| ${sampleLabel('p50 finalIntentToActionMs', sequentialSummary.finalIntentToAction, concurrentSummary.finalIntentToAction)} | ${sampleMs(sequentialSummary.medianMs, sequentialSummary.finalIntentToAction)} | ${sampleMs(concurrentSummary.medianMs, concurrentSummary.finalIntentToAction)} | ${savingText(savings.median)} |`,
+    `| ${sampleLabel('p95 finalIntentToActionMs', sequentialSummary.finalIntentToAction, concurrentSummary.finalIntentToAction)} | ${sampleMs(sequentialSummary.p95Ms, sequentialSummary.finalIntentToAction)} | ${sampleMs(concurrentSummary.p95Ms, concurrentSummary.finalIntentToAction)} | ${savingText(savings.p95)} |`,
     `| p95 <1,000 ms gate (complete coverage) | ${latencyGateText(sequentialSummary)} | ${latencyGateText(concurrentSummary)} | task success separate |`,
-    `| <1 s pass rate | ${percent(sequentialSummary.under1sPassRate)} | ${percent(concurrentSummary.under1sPassRate)} | ${passRateDelta === null ? '—' : `${number(passRateDelta)} percentage points`} |`,
-    `| Planned acknowledgement gate | ${sequentialSummary.acknowledgedStepsCompleteTrials}/${sequentialSummary.trials} | ${concurrentSummary.acknowledgedStepsCompleteTrials}/${concurrentSummary.trials} | acknowledgements only |`,
+    `| <1 s finalIntentToActionMs pass rate | ${percent(sequentialSummary.under1sPassRate)} | ${percent(concurrentSummary.under1sPassRate)} | ${passRateDelta === null ? '—' : `${number(passRateDelta)} percentage points`} |`,
+    `| Planned acknowledgement gate | ${sequentialSummary.acknowledgedStepsCompleteTrials}/${sequentialSummary.plannedTrials} | ${concurrentSummary.acknowledgedStepsCompleteTrials}/${concurrentSummary.plannedTrials} | acknowledgements only; unrun trials remain in the denominator |`,
     `| Task outcome | ${sequentialSummary.taskCompleteTrials} verified / ${sequentialSummary.outcomeUnverifiedTrials} unverified | ${concurrentSummary.taskCompleteTrials} verified / ${concurrentSummary.outcomeUnverifiedTrials} unverified | not inferred from clicks |`,
     `| Total reported tokens | ${number(sequentialSummary.totalTokens)}${sequentialSummary.usageComplete ? '' : '+'} | ${number(concurrentSummary.totalTokens)}${concurrentSummary.usageComplete ? '' : '+'} | ${number(tokenDelta)}${usageDeltaExact ? '' : ' (not exact)'} tokens |`,
   ];
@@ -164,8 +331,33 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     ...rows,
   ].join('\n');
   const warnings = [];
+  for (const [name, payload, summary] of [
+    ['sequential', sequential, sequentialSummary],
+    ['concurrent', concurrent, concurrentSummary],
+  ]) {
+    if (payload.runs.length !== payload.iterations) {
+      warnings.push(`${name} artifact contains ${payload.runs.length}/${payload.iterations} planned measured runs; missing runs fail latency coverage and remain in the <1 s denominator.`);
+    }
+    const plannedWarmups = payload.warmupIterations ?? 0;
+    const completedWarmups = payload.warmupRuns?.length ?? 0;
+    if (completedWarmups !== plannedWarmups) {
+      warnings.push(`${name} artifact contains ${completedWarmups}/${plannedWarmups} declared warm-up runs; warm-ups are reported separately and never silently discarded.`);
+    }
+    if (summary.validLatencySamples !== payload.iterations) {
+      warnings.push(`${name} has ${summary.validLatencySamples}/${payload.iterations} valid planned final-intent/action samples; fast completed trials cannot hide failed or missing trials.`);
+    }
+    if (summary.timeToFirstCommand.validSamples !== payload.iterations) {
+      warnings.push(`${name} has ${summary.timeToFirstCommand.validSamples}/${payload.iterations} valid planned time-to-first-command samples; provider TTFT is not substituted and missing samples fail the combined gate.`);
+    }
+    if (payload.iterations > 0 && summary.cohortGatePassed !== true) {
+      warnings.push(`${name} has no declared homogeneous complete cohort; its arithmetic metric summaries remain visible but subSecondGatePassed cannot pass or mix routes/origins.`);
+    }
+  }
+  if (sequential.coldStartup?.includedInMeasuredAggregate !== concurrent.coldStartup?.includedInMeasuredAggregate) {
+    warnings.push('Cold-start inclusion differs between modes; compare the marked cold run separately and do not claim a like-for-like warm distribution.');
+  }
   if (paired.length !== sequential.runs.length || paired.length !== concurrent.runs.length) {
-    warnings.push('Only trials with a finite first-action acknowledgement in both modes are included in paired savings; failed/no-action trials remain in the pass-rate denominator.');
+    warnings.push('Only trials with a finite final-intent-to-action acknowledgement in both modes are included in paired savings; failed/no-action trials remain in the pass-rate denominator.');
   }
   if (!sequentialSummary.usageComplete || !concurrentSummary.usageComplete) {
     warnings.push('One or more runs omitted provider usage. Token totals marked + are lower bounds, not exact totals.');
@@ -184,6 +376,10 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     model: sequential.model,
     instruction: sequential.instruction,
     targetTitle: sequential.targetTitle,
+    warmupIterations: sequential.warmupIterations ?? 0,
+    latencyBucket: sequential.latencyBucket ?? null,
+    endpoint: sequential.endpoint ?? null,
+    cohort: sequential.cohort ?? null,
     contract: sequential.contract,
     taskSuccessVerified: false,
     outcomeDefinition: 'taskComplete is null without an independent application-outcome label; acknowledgedStepsComplete counts native acknowledgements only',
@@ -193,10 +389,16 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
     pairedTrials: paired,
     pairedTrialCount: paired.length,
     passRateDeltaPercentagePoints: passRateDelta,
+    timeToFirstCommandPassRateDeltaPercentagePoints: ttfcPassRateDelta,
     usageDelta: { sequentialMinusConcurrentTokens: tokenDelta, exact: usageDeltaExact },
-    percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]',
-    latencyDefinition: 'final intent timestamp to first successful native executor acknowledgement; not verified task success',
-    latencyGateDefinition: 'null only for zero trials; false when any trial lacks a finite nonnegative first-action sample or nearest-rank p95 >= 1,000 ms; true only with complete coverage and p95 < 1,000 ms; independent of task success',
+    percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]; percentileCoverage=partial labels descriptive statistics over valid samples only and never satisfies planned coverage',
+    metricDefinitions: {
+      timeToFirstCommandMs: 'final intent timestamp after initial capture to first executable parsed command; provider request-scoped TTFC/TTFT is separate',
+      finalIntentToActionMs: 'final intent timestamp after initial capture to first successful native click acknowledgement; legacy firstActionMs is an alias in new artifacts',
+    },
+    latencyDefinition: 'finalIntentToActionMs: final intent timestamp to first successful native executor acknowledgement; not verified task success',
+    latencyGateDefinition: 'finalIntentToActionMs gate: null only for a genuinely empty plan with no runs; false for malformed artifacts, incomplete/invalid coverage below the planned count, or nearest-rank p95 >= 1,000 ms; true only with complete planned coverage and p95 < 1,000 ms; independent of task success',
+    subSecondGateDefinition: 'true only for a declared homogeneous complete cohort with raw provider/command and successful-model-click evidence when both timeToFirstCommandMs and finalIntentToActionMs have complete planned coverage and nearest-rank p95 strictly < 1,000 ms; unbucketed/mixed-route/no-action artifacts fail; null only for a genuinely empty plan with no runs',
     warnings,
   };
   return { markdown, comparison };

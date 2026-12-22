@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { benchmarkDryRunRequested, loadBenchmarkConfig } from '../agent/config';
 import {
   CALCULATOR_INSTRUCTION,
+  CALCULATOR_SINGLE_STEP_INSTRUCTION,
   CALCULATOR_TARGET_TITLE,
   REAL_BENCHMARK_MODEL,
   RealBenchmarkDriver,
@@ -41,11 +42,14 @@ function parseCli(argv: string[]): Cli {
   let mode: RealBenchmarkOptions['mode'] | undefined;
   let out = '';
   let iterations: number | undefined;
+  let warmupIterations: number | undefined;
   let maxRounds: number | undefined;
   let expectedSteps: number | undefined;
   let captureIntervalMs: number | undefined;
   let minInferenceIntervalMs: number | undefined;
   let timeoutMs: number | undefined;
+  let instruction: string | undefined;
+  let multiStep: boolean | undefined;
   let vision = false;
   let fullUia = false;
   let allowUnattendedInput = false;
@@ -66,8 +70,15 @@ function parseCli(argv: string[]): Cli {
       if (argument === '--out') index += 1;
       continue;
     }
+    const instructionValue = value(argv, index, '--instruction');
+    if (instructionValue) {
+      instruction = instructionValue;
+      if (argument === '--instruction') index += 1;
+      continue;
+    }
     const definitions: Array<[string, (value: number) => void]> = [
       ['--iterations', (value) => { iterations = value; }],
+      ['--warmups', (value) => { warmupIterations = value; }],
       ['--max-rounds', (value) => { maxRounds = value; }],
       ['--steps', (value) => { expectedSteps = value; }],
       ['--capture-interval-ms', (value) => { captureIntervalMs = value; }],
@@ -88,35 +99,44 @@ function parseCli(argv: string[]): Cli {
     else if (argument === '--full-uia' || argument === '--full-uia-tree' || argument === '--full-uia-34') fullUia = true;
     else if (argument === '--allow-unattended-input') allowUnattendedInput = true;
     else if (argument === '--include-prompts') includePrompts = true;
-    else if (argument === '--multi-step') {
-      // The dedicated real comparison always uses the same NDJSON prompt in
-      // both modes. This flag is accepted as an explicit scenario declaration.
+    else if (argument === '--single-step') {
+      if (multiStep === true) throw new Error('--single-step and --multi-step are mutually exclusive');
+      multiStep = false;
+    } else if (argument === '--multi-step') {
+      if (multiStep === false) throw new Error('--single-step and --multi-step are mutually exclusive');
+      multiStep = true;
     } else if (argument === '--help' || argument === '-h') help = true;
     else throw new Error(`Unknown argument: ${argument}`);
   }
   if (!mode && !help) throw new Error('--mode=sequential or --mode=concurrent is required');
+  const resolvedMultiStep = multiStep ?? true;
+  if (!resolvedMultiStep && mode === 'concurrent') {
+    throw new Error('--single-step requires --mode=sequential; concurrent input cannot be rolled back after a second command arrives');
+  }
+  const latencyBucket = resolvedMultiStep ? (vision ? 'model-vision' as const : null) : (vision ? 'model-vision' as const : 'model-text' as const);
   return {
     options: {
       mode: mode ?? 'sequential',
       iterations,
+      warmupIterations,
       maxRounds,
       expectedSteps,
       captureIntervalMs,
       minInferenceIntervalMs,
       timeoutMs,
-      instruction: CALCULATOR_INSTRUCTION,
+      instruction: instruction ?? (resolvedMultiStep ? CALCULATOR_INSTRUCTION : CALCULATOR_SINGLE_STEP_INSTRUCTION),
       model: REAL_BENCHMARK_MODEL,
       targetTitle: CALCULATOR_TARGET_TITLE,
-      // Both modes intentionally share the multi-step prompt. Sequential
-      // buffers it; concurrent executes it incrementally.
-      multiStep: true,
+      multiStep: resolvedMultiStep,
+      latencyBucket,
       mediaIncluded: vision,
-      captureMedia: true,
+      // Text single-step does not capture or send an image; vision does.
+      captureMedia: resolvedMultiStep ? true : vision,
       fullUiaTree: fullUia,
       require34: fullUia,
       includePrompts,
     },
-    out: out || `benchmarks/real-${mode ?? 'sequential'}.json`,
+    out: out || `benchmarks/real-${mode ?? 'sequential'}${resolvedMultiStep ? '' : '-single-step'}${vision ? '-vision' : ''}.json`,
     allowUnattendedInput,
     vision,
     fullUia,
@@ -150,14 +170,27 @@ async function writeResult(result: RealBenchmarkResult, out: string): Promise<{ 
       instruction: result.instruction,
       targetTitle: result.targetTitle,
       multiStep: result.multiStep,
+      warmupIterations: result.warmupIterations,
+      latencyBucket: result.latencyBucket,
+      endpoint: result.endpoint,
+      cohort: result.cohort,
+      metricDefinitions: result.metricDefinitions,
+      coldStartup: result.coldStartup,
       mediaIncluded: result.mediaIncluded,
       fullUiaTree: result.fullUiaTree,
       require34: result.require34,
       contract: result.contract,
       taskSuccessVerified: result.taskSuccessVerified,
     },
+    ...result.warmupRuns.map((run) => ({ kind: 'cuebolt-real-benchmark-warmup-run-v1', run })),
     ...result.runs.map((run) => ({ kind: 'cuebolt-real-benchmark-run-v1', run })),
-    { kind: 'cuebolt-real-benchmark-jsonl-footer-v1', aggregate: result.aggregate, ok: result.ok },
+    {
+      kind: 'cuebolt-real-benchmark-jsonl-footer-v1',
+      aggregate: result.aggregate,
+      warmupAggregate: result.warmupAggregate,
+      coldStartup: result.coldStartup,
+      ok: result.ok,
+    },
   ];
   await writeFlushed(jsonlPath, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`);
   return { json: jsonPath, jsonl: jsonlPath };
@@ -166,8 +199,9 @@ async function writeResult(result: RealBenchmarkResult, out: string): Promise<{ 
 async function main(): Promise<void> {
   const cli = parseCli(process.argv.slice(2));
   if (cli.help) {
-    console.log('Usage: npm run benchmark:real -- --mode=sequential|concurrent [--vision] [--full-uia] [--allow-unattended-input] [--out=path.json]');
-    console.log('Both modes use gemini-3.5-flash-lite, the same Calculator NDJSON prompt, and the real native driver.');
+    console.log('Usage: npm run benchmark:real -- --mode=sequential|concurrent [--multi-step|--single-step] [--vision] [--warmups=2] [--iterations=30] [--instruction=text] [--full-uia] [--allow-unattended-input] [--out=path.json]');
+    console.log('Multi-step remains the default for paired sequential/concurrent comparisons. Single-step is sequential-only, defaults to Click 1, and declares a model-text or model-vision cohort.');
+    console.log('Warm-ups are real declared runs stored separately; use 2–3 warmups followed by 20–30 measured trials for the sub-second protocol. No local-router cohort is synthesized.');
     return;
   }
   if (benchmarkDryRunRequested()) {
@@ -176,6 +210,9 @@ async function main(): Promise<void> {
   if (process.platform !== 'win32') throw new Error('The real benchmark requires Windows and the published Cuebolt.WindowsAgent.exe; no virtual fallback is available');
   const config = loadBenchmarkConfig();
   if (config.dryRun) throw new Error('Real benchmark configuration must be live; refusing a dry-run measurement');
+  if (cli.options.multiStep === false && config.gemini.multiStep === true) {
+    throw new Error('Single-step runs require GEMINI_MULTI_STEP=false; refusing to mix provider prompt modes');
+  }
   const configuredModel = config.gemini.model.replace(/^models\//i, '');
   if (configuredModel !== REAL_BENCHMARK_MODEL) throw new Error(`GEMINI_MODEL must be exactly ${REAL_BENCHMARK_MODEL} for this comparison`);
   if (!config.gemini.apiKey && !config.gemini.accessToken) throw new Error('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN is required');
@@ -189,7 +226,7 @@ async function main(): Promise<void> {
       ...config.gemini,
       model: REAL_BENCHMARK_MODEL,
       mediaMode: cli.vision ? 'always' : config.gemini.mediaMode,
-      multiStep: true,
+      multiStep: cli.options.multiStep,
     },
     windowsAgentPath: config.windowsAgentPath,
     allowedTargets: config.allowedTargets,
@@ -206,6 +243,11 @@ async function main(): Promise<void> {
     ...gates,
     taskSuccessVerified: false,
     ...paths,
+    endpoint: result.endpoint,
+    cohort: result.cohort,
+    coldStartup: result.coldStartup,
+    warmupIterations: result.warmupIterations,
+    warmupAggregate: result.warmupAggregate,
     aggregate: result.aggregate,
   }, null, 2));
   // This status covers only the explicit technical/evidence gates. It never

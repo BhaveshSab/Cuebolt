@@ -27,6 +27,16 @@ function run(trial, firstActionMs, overrides = {}) {
   };
 }
 
+function modelTextRun(trial, firstActionMs, overrides = {}) {
+  return run(trial, firstActionMs, {
+    observedOrigins: ['model'],
+    observedRoutes: ['text'],
+    providerRequests: [{ route: 'text', mediaIncluded: false }],
+    actions: [{ ok: true, type: 'click', origin: 'model', route: 'text' }],
+    ...overrides,
+  });
+}
+
 function payload(mode, runs, overrides = {}) {
   return {
     kind: 'cuebolt-real-benchmark-v1',
@@ -70,6 +80,19 @@ test('comparator computes paired nearest-rank statistics without inferring task 
   assert.match(markdown, /\| Task outcome \|/);
   assert.match(markdown, /0 verified \/ 2 unverified/);
   assert.ok(comparison.warnings.some((warning) => warning.includes('not task success')));
+  const explicitMetric = compareBenchmarkPayloads(
+    payload('sequential', [run(0, 999, { finalIntentToActionMs: 100 })]),
+    payload('concurrent', [run(0, 888, { finalIntentToActionMs: 50 })]),
+  );
+  assert.deepEqual(explicitMetric.comparison.pairedTrials, [
+    { trial: 0, sequentialMs: 100, concurrentMs: 50, savedMs: 50 },
+  ], 'paired savings use the explicit metric, not a conflicting legacy alias');
+  const invalidExplicitMetric = compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100, { finalIntentToActionMs: null })]),
+    payload('concurrent', [run(0, 50)]),
+  );
+  assert.equal(invalidExplicitMetric.comparison.pairedTrialCount, 0,
+    'a present null explicit metric never falls back to the legacy alias for pairing');
 });
 
 test('comparator rejects mismatched allowlist/adapter contracts and non-NDJSON pairs', () => {
@@ -81,6 +104,10 @@ test('comparator rejects mismatched allowlist/adapter contracts and non-NDJSON p
   assert.throws(() => compareBenchmarkPayloads(sequential, { ...concurrent, multiStep: false }), /configuration mismatch|NDJSON/);
   assert.throws(() => compareBenchmarkPayloads(sequential, { ...concurrent, mediaIncluded: true }), /mediaIncluded/);
   assert.throws(() => compareBenchmarkPayloads(sequential, { ...concurrent, captureMedia: false }), /captureMedia/);
+  assert.throws(() => compareBenchmarkPayloads(
+    { ...sequential, endpoint: { host: 'asia-south1-aiplatform.googleapis.com', region: 'asia-south1' } },
+    { ...concurrent, endpoint: { host: 'us-central1-aiplatform.googleapis.com', region: 'us-central1' } },
+  ), /configuration mismatch for endpoint/);
   assert.throws(() => compareBenchmarkPayloads(sequential, { ...concurrent, contract: null }), /contract/);
   const missingOutcomeFlag = copy(concurrent);
   delete missingOutcomeFlag.taskSuccessVerified;
@@ -106,10 +133,151 @@ test('comparator retains failed trials in the pass-rate denominator and warns ab
   );
   assert.equal(allMissing.comparison.sequential.latencyGatePassed, false, 'nonempty all-missing coverage fails, rather than becoming unknown');
   assert.equal(allMissing.comparison.concurrent.latencyGatePassed, false);
-  assert.match(allMissing.markdown, /FAIL \(0\/1 samples; p95 —\)/);
+  assert.match(allMissing.markdown, /FAIL \(0\/1 planned samples; p95 —\)/);
   assert.doesNotMatch(allMissing.markdown, /UNKNOWN/);
   assert.ok(comparison.warnings.some((warning) => warning.includes('Vision was requested')));
   assert.ok(comparison.warnings.some((warning) => warning.includes('failed/no-action')));
+});
+
+test('comparator fails truncated artifacts against their planned trial count', () => {
+  const sequential = payload('sequential', [run(0, 100)], { iterations: 30 });
+  const concurrent = payload('concurrent', [run(0, 100)], { iterations: 30 });
+  const { comparison, markdown } = compareBenchmarkPayloads(sequential, concurrent);
+  for (const summary of [comparison.sequential, comparison.concurrent]) {
+    assert.equal(summary.trials, 1);
+    assert.equal(summary.plannedTrials, 30);
+    assert.equal(summary.latencyGatePassed, false);
+    assert.equal(summary.under1sPassRate, 1 / 30);
+    assert.equal(summary.usageComplete, false);
+    assert.equal(summary.outcomeUnverifiedTrials, 30);
+  }
+  assert.match(markdown, /1\/30 planned samples/);
+  assert.match(markdown, /Planned acknowledgement gate \| 1\/30 \| 1\/30/);
+  assert.match(markdown, /0 verified \/ 30 unverified/);
+  assert.equal(comparison.sequential.finalIntentToAction.percentileCoverage, 'partial');
+  assert.match(markdown, /p95 finalIntentToActionMs \(partial coverage\)/);
+  assert.match(markdown, /100 ms \(partial 1\/30 valid\/planned\)/);
+  assert.ok(comparison.warnings.some((warning) => warning.includes('1/30 planned measured runs')));
+  const emptyPlan = compareBenchmarkPayloads(
+    payload('sequential', [], { iterations: 30 }),
+    payload('concurrent', [], { iterations: 30 }),
+  );
+  assert.equal(emptyPlan.comparison.sequential.latencyGatePassed, false);
+  assert.equal(emptyPlan.comparison.concurrent.latencyGatePassed, false);
+  const fastUnbucketed = compareBenchmarkPayloads(
+    payload('sequential', [
+      run(0, 100, { timeToFirstCommandMs: 50 }),
+      run(1, 200, { timeToFirstCommandMs: 75 }),
+    ]),
+    payload('concurrent', [
+      run(0, 100, { timeToFirstCommandMs: 50 }),
+      run(1, 200, { timeToFirstCommandMs: 75 }),
+    ]),
+  );
+  assert.equal(fastUnbucketed.comparison.sequential.timeToFirstCommand.gatePassed, true);
+  assert.equal(fastUnbucketed.comparison.sequential.finalIntentToAction.gatePassed, true);
+  assert.equal(fastUnbucketed.comparison.sequential.cohortGatePassed, false);
+  assert.equal(fastUnbucketed.comparison.sequential.subSecondGatePassed, false);
+  const fastDeclared = compareBenchmarkPayloads(
+    payload('sequential', [
+      modelTextRun(0, 100, { timeToFirstCommandMs: 50 }),
+      modelTextRun(1, 200, { timeToFirstCommandMs: 75 }),
+    ], { latencyBucket: 'model-text' }),
+    payload('concurrent', [
+      modelTextRun(0, 100, { timeToFirstCommandMs: 50 }),
+      modelTextRun(1, 200, { timeToFirstCommandMs: 75 }),
+    ], { latencyBucket: 'model-text' }),
+  );
+  assert.equal(fastDeclared.comparison.sequential.cohortGatePassed, true);
+  assert.equal(fastDeclared.comparison.sequential.subSecondGatePassed, true);
+  const noActionDeclared = compareBenchmarkPayloads(
+    payload('sequential', [modelTextRun(0, 100, { timeToFirstCommandMs: 50, actions: [] })], { latencyBucket: 'model-text' }),
+    payload('concurrent', [modelTextRun(0, 100, { timeToFirstCommandMs: 50, actions: [] })], { latencyBucket: 'model-text' }),
+  );
+  assert.equal(noActionDeclared.comparison.sequential.finalIntentToAction.gatePassed, true);
+  assert.equal(noActionDeclared.comparison.sequential.cohortGatePassed, false);
+  assert.equal(noActionDeclared.comparison.sequential.subSecondGatePassed, false,
+    'finite latency fields without a successful click cannot pass the combined gate');
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100)], { iterations: 0 }),
+    payload('concurrent', [run(0, 100)], { iterations: 0 }),
+  ), /zero planned trials but contains measured runs/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100), run(0, 200)]),
+    payload('concurrent', [run(0, 100), run(1, 200)]),
+  ), /duplicate trial ID 0/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100), run(2, 200)], { iterations: 2 }),
+    payload('concurrent', [run(0, 100), run(1, 200)]),
+  ), /invalid trial ID 2/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100), run(1, 200), run(2, 300)], { iterations: 2 }),
+    payload('concurrent', [run(0, 100), run(1, 200)]),
+  ), /extra runs are not allowed/);
+});
+
+test('comparator reports TTFC and final-intent metrics independently', () => {
+  const sequential = payload('sequential', [
+    modelTextRun(0, 500, { timeToFirstCommandMs: 100, finalIntentToActionMs: 500 }),
+    modelTextRun(1, 1500, { timeToFirstCommandMs: 300, finalIntentToActionMs: 1500 }),
+  ], { latencyBucket: 'model-text' });
+  const concurrent = payload('concurrent', [
+    modelTextRun(0, 400, { timeToFirstCommandMs: 80, finalIntentToActionMs: 400 }),
+    modelTextRun(1, 600, { timeToFirstCommandMs: 200, finalIntentToActionMs: 600 }),
+  ], { latencyBucket: 'model-text' });
+  const { comparison, markdown } = compareBenchmarkPayloads(sequential, concurrent);
+  assert.equal(comparison.sequential.timeToFirstCommand.p50Ms, 100);
+  assert.equal(comparison.sequential.timeToFirstCommand.p95Ms, 300);
+  assert.equal(comparison.sequential.timeToFirstCommand.under1sPercentage, 100);
+  assert.equal(comparison.sequential.finalIntentToAction.p50Ms, 500);
+  assert.equal(comparison.sequential.finalIntentToAction.p95Ms, 1500);
+  assert.equal(comparison.sequential.finalIntentToAction.under1sPercentage, 50);
+  assert.equal(comparison.sequential.subSecondGatePassed, false);
+  assert.equal(comparison.concurrent.subSecondGatePassed, true);
+  assert.match(markdown, /p50 timeToFirstCommandMs/);
+  assert.match(markdown, /p95 finalIntentToActionMs/);
+  assert.match(markdown, /<1 s timeToFirstCommandMs pass rate/);
+});
+
+test('comparator refuses mismatched warm-up declarations and mixed declared cohorts', () => {
+  const sequential = payload('sequential', [run(0, 100)]);
+  const concurrent = payload('concurrent', [run(0, 100)]);
+  assert.throws(() => compareBenchmarkPayloads(sequential, { ...concurrent, warmupIterations: 2 }), /configuration mismatch for warmupIterations/i);
+  const textSequential = payload('sequential', [run(0, 100, {
+    phase: 'measured', observedOrigins: ['model'], observedRoutes: ['vision'],
+    providerRequests: [{ route: 'vision', mediaIncluded: true }],
+  })], { latencyBucket: 'model-text' });
+  const textConcurrent = payload('concurrent', [run(0, 100, {
+    phase: 'measured', observedOrigins: ['model'], observedRoutes: ['vision'],
+    providerRequests: [{ route: 'vision', mediaIncluded: true }],
+  })], { latencyBucket: 'model-text' });
+  assert.throws(() => compareBenchmarkPayloads(textSequential, textConcurrent), /mixes provider route\/media evidence/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100, { observedOrigins: ['local'] })]),
+    payload('concurrent', [run(0, 100)]),
+  ), /unsupported origin=local/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [run(0, 100, { actions: [{ origin: 'unknown', route: 'text' }] })]),
+    payload('concurrent', [run(0, 100)]),
+  ), /unsupported command origin=unknown/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [modelTextRun(0, 100, { actions: [{ origin: 'model', route: 'vision' }] })], { latencyBucket: 'model-text' }),
+    payload('concurrent', [modelTextRun(0, 100)], { latencyBucket: 'model-text' }),
+  ), /mixes command origin\/route/);
+  const warmupInMeasured = payload('sequential', [run(0, 100, { phase: 'warmup' })]);
+  assert.throws(() => compareBenchmarkPayloads(warmupInMeasured, payload('concurrent', [run(0, 100)])), /warm-ups must remain in warmupRuns/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [], { iterations: 0, warmupIterations: 0, warmupRuns: [run(0, 100, { phase: 'warmup' })] }),
+    payload('concurrent', [], { iterations: 0, warmupIterations: 0, warmupRuns: [] }),
+  ), /zero warm-ups but contains warm-up runs/);
+  assert.throws(() => compareBenchmarkPayloads(
+    payload('sequential', [], { iterations: 0, warmupIterations: 2, warmupRuns: [
+      run(0, 100, { phase: 'warmup' }), run(0, 100, { phase: 'warmup' }),
+    ] }),
+    payload('concurrent', [], { iterations: 0, warmupIterations: 2, warmupRuns: [
+      run(0, 100, { phase: 'warmup' }), run(1, 100, { phase: 'warmup' }),
+    ] }),
+  ), /warm-up runs contain duplicate trial ID 0/);
 });
 
 test('usage delta is signed and marked non-exact when either artifact omits usage', () => {

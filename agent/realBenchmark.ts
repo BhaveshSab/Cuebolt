@@ -36,6 +36,8 @@ import type {
 import {
   accumulateGeminiUsage,
   GeminiModelAdapter,
+  isOfficialVertexHostname,
+  vertexLocationFromHostname,
   type GeminiAdapterOptions,
   type GeminiPromptDiagnostic,
   type GeminiRequestTiming,
@@ -49,7 +51,47 @@ import {
 
 export const REAL_BENCHMARK_MODEL = 'gemini-3.5-flash-lite';
 export const CALCULATOR_INSTRUCTION = 'Click 1, then plus, then 2, then equals';
+export const CALCULATOR_SINGLE_STEP_INSTRUCTION = 'Click 1';
 export const CALCULATOR_TARGET_TITLE = 'Calculator';
+
+export type RealBenchmarkLatencyBucket = 'model-text' | 'model-vision';
+export type RealBenchmarkPhase = 'warmup' | 'measured';
+
+export type BenchmarkPercentileCoverage = 'empty' | 'unavailable' | 'partial' | 'complete';
+
+export interface BenchmarkMetricSummary {
+  plannedTrials: number;
+  validSamples: number;
+  meanMs: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  /** Fraction of all planned trials under 1,000 ms; missing/failed trials are not passes. */
+  under1sPassRate: number | null;
+  under1sPercentage: number | null;
+  completeCoverage: boolean;
+  /** Descriptive percentiles never substitute for planned-trial coverage. */
+  percentileCoverage: BenchmarkPercentileCoverage;
+  /** Null only for an empty plan; false for incomplete/invalid coverage or p95 >= 1,000 ms. */
+  gatePassed: boolean | null;
+}
+
+export interface BenchmarkCohortGateInput {
+  declaredBucket: RealBenchmarkLatencyBucket | null;
+  homogeneous: boolean;
+}
+
+export interface RealBenchmarkCohortReport extends BenchmarkCohortGateInput {
+  declaredBucket: RealBenchmarkLatencyBucket | null;
+  plannedTrials: number;
+  completedTrials: number;
+  observedOrigins: string[];
+  observedRoutes: string[];
+  localCommandCount: number;
+  modelCommandCount: number;
+  homogeneous: boolean;
+  /** The real CLI does not install LocalCommandRouter; zero local commands is not a local benchmark. */
+  localRouterExercised: false;
+}
 
 function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value) ?? 'null').digest('hex');
@@ -84,11 +126,11 @@ export interface BenchmarkContract {
 /** Injectable boundary used by deterministic tests and the real CLI driver. */
 export interface BenchmarkDriver {
   capture(options: { mediaIncluded: boolean; captureMedia: boolean }): Promise<ScreenFrame>;
-  createModel(options: { multiStep: boolean; hooks: BenchmarkModelHooks }): ModelAdapter;
+  createModel(options: { multiStep: boolean; hooks: BenchmarkModelHooks; latencyBucket?: RealBenchmarkLatencyBucket | null }): ModelAdapter;
   createExecutor(hooks: BenchmarkExecutorHooks): Executor;
   /** Optional real-driver signal used to keep polling out of the click/ack window. */
   nativeInputInFlight?(): boolean;
-  contract?(multiStep: boolean): BenchmarkContract;
+  contract?(multiStep: boolean, latencyBucket?: RealBenchmarkLatencyBucket | null): BenchmarkContract;
   close(): void | Promise<void>;
 }
 
@@ -169,24 +211,38 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     return this.native.nativeInputInFlight;
   }
 
-  contract(multiStep: boolean): BenchmarkContract {
+  contract(multiStep: boolean, latencyBucket: RealBenchmarkLatencyBucket | null = null): BenchmarkContract {
     const gemini = this.options.gemini;
+    const baseUrl = gemini.baseUrl ?? 'https://generativelanguage.googleapis.com';
+    const endpointHost = new URL(baseUrl).hostname.toLowerCase();
+    const officialVertex = isOfficialVertexHostname(endpointHost);
+    const hostnameLocation = officialVertex ? vertexLocationFromHostname(endpointHost) : undefined;
+    const configuredLocation = gemini.vertexLocation?.toLowerCase();
+    if (hostnameLocation && configuredLocation && hostnameLocation !== configuredLocation) {
+      throw new Error(`GEMINI_VERTEX_LOCATION=${configuredLocation} conflicts with GEMINI_BASE_URL region ${hostnameLocation}`);
+    }
+    const endpointLocation = officialVertex
+      ? (configuredLocation ?? hostnameLocation ?? 'global')
+      : null;
     const adapter = {
       model: REAL_BENCHMARK_MODEL,
-      baseUrlSha256: digest(gemini.baseUrl ?? 'https://generativelanguage.googleapis.com'),
+      baseUrlSha256: digest(baseUrl),
+      endpointHost,
+      endpointLocation,
       authMode: gemini.accessToken ? 'accessToken' : gemini.apiKey ? 'apiKey' : 'missing',
       cachedContentSha256: gemini.cachedContent ? digest(gemini.cachedContent) : null,
       thinkingBudget: gemini.thinkingBudget ?? null,
       thinkingLevel: gemini.thinkingLevel ?? null,
       mediaResolution: gemini.mediaResolution ?? null,
-      mediaMode: gemini.mediaMode ?? 'auto',
+      mediaMode: latencyBucket === 'model-text' ? 'never' : latencyBucket === 'model-vision' ? 'always' : gemini.mediaMode ?? 'auto',
+      latencyBucket,
       maxOutputTokens: gemini.maxOutputTokens ?? null,
       elementLimit: gemini.elementLimit ?? 50,
       transport: gemini.transport ?? 'http2',
       priorityPayGo: gemini.priorityPayGo === true,
       priorityOnly: gemini.priorityOnly === true,
       vertexProjectSha256: gemini.vertexProject ? digest(gemini.vertexProject) : null,
-      vertexLocation: gemini.vertexLocation ?? null,
+      vertexLocation: endpointLocation,
       retryBackoffMs: gemini.retryBackoffMs ?? 50,
       multiStep,
     };
@@ -203,11 +259,12 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     };
   }
 
-  createModel({ multiStep, hooks }: { multiStep: boolean; hooks: BenchmarkModelHooks }): ModelAdapter {
+  createModel({ multiStep, hooks, latencyBucket = null }: { multiStep: boolean; hooks: BenchmarkModelHooks; latencyBucket?: RealBenchmarkLatencyBucket | null }): ModelAdapter {
     const model = new GeminiModelAdapter({
       ...this.options.gemini,
       model: REAL_BENCHMARK_MODEL,
       allowedTargets: this.allowedTargets,
+      mediaMode: latencyBucket === 'model-text' ? 'never' : latencyBucket === 'model-vision' ? 'always' : this.options.gemini.mediaMode,
       multiStep,
       onPrompt: hooks.onPrompt,
       onTiming: hooks.onTiming,
@@ -340,6 +397,10 @@ export interface RealBenchmarkOptions {
   timeoutMs?: number;
   quiesceMs?: number;
   includePrompts?: boolean;
+  /** Separate real warm-up runs; never included in measured latency statistics. */
+  warmupIterations?: number;
+  /** Declared homogeneous single-step route; mixed-route artifacts cannot claim this bucket. */
+  latencyBucket?: RealBenchmarkLatencyBucket | null;
 }
 
 export interface BenchmarkPromptRecord {
@@ -369,6 +430,9 @@ export interface BenchmarkCaptureRecord {
 
 export interface RealBenchmarkRun {
   trial: number;
+  phase: RealBenchmarkPhase;
+  /** True only for the first executed run in this process, including a warm-up. */
+  coldStartup: boolean;
   mode: RealBenchmarkMode;
   ok: boolean;
   /** Null means no independent application-outcome label was supplied. */
@@ -381,7 +445,16 @@ export interface RealBenchmarkRun {
   intentAt: number;
   finishedAt: number;
   totalMs: number | null;
+  /** Final intent → first executable parsed command; provider TTFT is not a substitute. */
+  timeToFirstCommandMs: number | null;
+  /** Final intent → first successful native click acknowledgement; raw precision. */
+  finalIntentToActionMs: number | null;
+  /** Legacy alias for finalIntentToActionMs, retained for older comparators. */
   firstActionMs: number | null;
+  observedOrigins: string[];
+  observedRoutes: string[];
+  localCommandCount: number;
+  modelCommandCount: number;
   successfulClicks: number;
   expectedSteps: number;
   actions: Record<string, unknown>[];
@@ -402,12 +475,21 @@ export interface RealBenchmarkRun {
 }
 
 export interface RealBenchmarkAggregate {
+  timeToFirstCommand: BenchmarkMetricSummary;
+  finalIntentToAction: BenchmarkMetricSummary;
+  /** True only for a declared, homogeneous cohort with complete planned runs and raw successful-click evidence. */
+  cohortGatePassed: boolean | null;
+  /** True only when the cohort and both requested metric p95/coverage gates pass. */
+  subSecondGatePassed: boolean | null;
+  /** Completed measured runs actually present in the artifact. */
   trials: number;
+  /** Predeclared measured runs; missing runs fail coverage and the pass-rate denominator. */
+  plannedTrials: number;
   validLatencySamples: number;
   meanMs: number | null;
   medianMs: number | null;
   p95Ms: number | null;
-  /** Null for zero trials; false for incomplete coverage or p95 >= 1,000 ms. */
+  /** Null only for a genuinely empty plan; false for malformed/incomplete coverage or p95 >= 1,000 ms. */
   latencyGatePassed: boolean | null;
   under1sPassRate: number | null;
   totalTokens: number;
@@ -431,12 +513,33 @@ export interface RealBenchmarkResult {
   fullUiaTree: boolean;
   require34: boolean;
   expectedSteps: number;
+  /** Planned measured trials; warm-ups are declared and stored separately. */
   iterations: number;
+  warmupIterations: number;
+  latencyBucket: RealBenchmarkLatencyBucket | null;
+  endpoint: { host: string; region: string | null } | null;
+  cohort: RealBenchmarkCohortReport;
+  metricDefinitions: {
+    timeToFirstCommandMs: string;
+    finalIntentToActionMs: string;
+    providerRequestTimeToFirstCommandMs: string;
+  };
+  coldStartup: {
+    phase: RealBenchmarkPhase;
+    trial: number;
+    totalMs: number | null;
+    timeToFirstCommandMs: number | null;
+    finalIntentToActionMs: number | null;
+    includedInMeasuredAggregate: boolean;
+  } | null;
   taskSuccessVerified: false;
   /** Null only for injected test drivers; the real CLI always supplies this. */
   contract: BenchmarkContract | null;
+  /** Measured runs only; warm-up runs never enter this array or its aggregate. */
   runs: RealBenchmarkRun[];
+  warmupRuns: RealBenchmarkRun[];
   aggregate: RealBenchmarkAggregate;
+  warmupAggregate: RealBenchmarkAggregate;
   notes: string[];
   [key: string]: unknown;
 }
@@ -464,6 +567,13 @@ class TrialContext {
   readonly completedProviderRequestIds = new Set<string>();
   readonly actions: InternalAction[] = [];
   readonly actionRecorded = new WeakSet<Command>();
+  private readonly cohortRecorded = new WeakSet<Command>();
+  private readonly observedOrigins = new Set<string>();
+  private readonly observedRoutes = new Set<string>();
+  private firstExecutableCommandAt: number | undefined;
+  private executableCommandCount = 0;
+  private localCommandCount = 0;
+  private modelCommandCount = 0;
   captureCount = 0;
   activeExecutions = 0;
   actionBarrierCount = 0;
@@ -475,6 +585,8 @@ class TrialContext {
     readonly trial: number,
     readonly options: NormalizedBenchmarkOptions,
     readonly now: () => number,
+    readonly phase: RealBenchmarkPhase = 'measured',
+    readonly coldStartup = false,
   ) {
     this.startedAt = now();
     this.intentAt = this.startedAt;
@@ -556,8 +668,48 @@ class TrialContext {
     this.commandTimings.set(key, merged);
   }
 
-  commandPhase(command: Command, _phase: CommandTimingPhase): void {
+  commandPhase(command: Command, phase: CommandTimingPhase): void {
+    if (phase === 'parsed' && command.type !== 'need_vision' && !this.cohortRecorded.has(command)) {
+      this.cohortRecorded.add(command);
+      this.executableCommandCount += 1;
+      const origin = command.origin ?? 'unknown';
+      const route = command.route ?? 'unknown';
+      this.observedOrigins.add(origin);
+      this.observedRoutes.add(route);
+      if (origin === 'local') this.localCommandCount += 1;
+      if (origin === 'model') this.modelCommandCount += 1;
+      const parsedAt = command.timing?.parsedAt;
+      if (parsedAt !== undefined && Number.isFinite(parsedAt) &&
+          (this.firstExecutableCommandAt === undefined || parsedAt < this.firstExecutableCommandAt)) {
+        this.firstExecutableCommandAt = parsedAt;
+      }
+    }
     if (command.timing) this.rememberTiming({ ...command.timing });
+  }
+
+  validateDeclaredCohort(): void {
+    // This driver has no local-router benchmark cohort. Never pool an injected
+    // local/unknown command with model latency and then relabel the aggregate.
+    for (const origin of this.observedOrigins) {
+      if (origin !== 'model') this.error(`Real benchmark observed unsupported command origin=${origin}; local and model cohorts are not mixed`);
+    }
+    const bucket = this.options.latencyBucket;
+    if (bucket === null) return;
+    const expectedRoute = bucket === 'model-text' ? 'text' : 'vision';
+    const expectedMedia = bucket === 'model-vision';
+    for (const request of this.providerRequests.values()) {
+      if (request.route !== expectedRoute || request.mediaIncluded !== expectedMedia) {
+        this.error(`Declared ${bucket} cohort observed route=${request.route}, mediaIncluded=${request.mediaIncluded} on ${request.requestId}`);
+      }
+    }
+    for (const route of this.observedRoutes) {
+      if (route !== expectedRoute) this.error(`Declared ${bucket} cohort observed command route=${route}`);
+    }
+    for (const action of this.actions) {
+      if (action.command.origin !== 'model' || action.command.route !== expectedRoute) {
+        this.error(`Declared ${bucket} cohort observed action origin=${action.command.origin ?? 'unknown'}, route=${action.command.route ?? 'unknown'}`);
+      }
+    }
   }
 
   recordProviderTiming(timing: GeminiRequestTiming): void {
@@ -650,13 +802,20 @@ class TrialContext {
     const actions = this.actions.map((action) => actionRecord(action, this.intentAt));
     const first = this.actions.find((action) => action.ok && action.command.type === 'click');
     const finishedAt = this.now();
-    const firstActionMs = measureBenchmarkFirstAction(first);
+    // Benchmark TTFC starts at the same final-intent boundary as end-to-end
+    // latency, not at provider request start. The adapter's request-scoped
+    // timeToFirstCommandMs remains available separately in providerRequests.
+    const timeToFirstCommandMs = measureElapsed(this.intentAt, this.firstExecutableCommandAt) ?? null;
+    const finalIntentToActionMs = measureElapsed(this.intentAt, first?.actionAt) ?? null;
     const errors = [...this.errors];
-    if (first && firstActionMs === null) errors.push('Invalid first-action clock delta');
+    if (this.executableCommandCount > 0 && timeToFirstCommandMs === null) errors.push('Invalid time-to-first-command clock delta');
+    if (first && finalIntentToActionMs === null) errors.push('Invalid first-action clock delta');
     const successfulClicks = this.successfulClicks;
     const acknowledgedStepsComplete = successfulClicks >= this.options.expectedSteps;
     return {
       trial: this.trial,
+      phase: this.phase,
+      coldStartup: this.coldStartup,
       mode: this.options.mode,
       ok: errors.length === 0 && successfulClicks > 0,
       // No screenshot diff, Calculator display reader, or human outcome label
@@ -669,7 +828,13 @@ class TrialContext {
       intentAt: this.intentAt,
       finishedAt,
       totalMs: measureElapsed(this.startedAt, finishedAt) ?? null,
-      firstActionMs: firstActionMs !== null && Number.isFinite(firstActionMs) && firstActionMs >= 0 ? firstActionMs : null,
+      timeToFirstCommandMs,
+      finalIntentToActionMs,
+      firstActionMs: finalIntentToActionMs,
+      observedOrigins: [...this.observedOrigins].sort(),
+      observedRoutes: [...this.observedRoutes].sort(),
+      localCommandCount: this.localCommandCount,
+      modelCommandCount: this.modelCommandCount,
       successfulClicks,
       expectedSteps: this.options.expectedSteps,
       actions,
@@ -709,6 +874,8 @@ interface NormalizedBenchmarkOptions extends RealBenchmarkOptions {
   timeoutMs: number;
   quiesceMs: number;
   includePrompts: boolean;
+  warmupIterations: number;
+  latencyBucket: RealBenchmarkLatencyBucket | null;
 }
 
 function normalizeOptions(options: RealBenchmarkOptions): NormalizedBenchmarkOptions {
@@ -726,25 +893,44 @@ function normalizeOptions(options: RealBenchmarkOptions): NormalizedBenchmarkOpt
     return result;
   };
   const fullUiaTree = options.fullUiaTree === true;
+  const multiStep = options.multiStep ?? true;
+  const latencyBucket = options.latencyBucket ?? null;
+  if (latencyBucket !== null && !['model-text', 'model-vision'].includes(latencyBucket)) {
+    throw new Error('latencyBucket must be model-text, model-vision, or null');
+  }
+  if (!multiStep && options.mode !== 'sequential') {
+    throw new Error('Single-step benchmarks require sequential mode so multiple commands can be rejected before input');
+  }
+  const expectedSteps = integer(options.expectedSteps, multiStep ? 4 : 1, 1, 8, 'expectedSteps');
+  const maxRounds = integer(options.maxRounds, multiStep ? 4 : 1, 1, 8, 'maxRounds');
+  if (!multiStep && (expectedSteps !== 1 || maxRounds !== 1)) {
+    throw new Error('Single-step benchmarks require exactly one expected step and one model round');
+  }
+  const bucketMedia = latencyBucket === null ? undefined : latencyBucket === 'model-vision';
+  if (bucketMedia !== undefined && options.mediaIncluded !== undefined && options.mediaIncluded !== bucketMedia) {
+    throw new Error(`mediaIncluded=${options.mediaIncluded} conflicts with declared ${latencyBucket} cohort`);
+  }
   return {
     ...options,
     mode: options.mode,
-    iterations: integer(options.iterations, 1, 1, 20, 'iterations'),
-    instruction: options.instruction ?? CALCULATOR_INSTRUCTION,
+    iterations: integer(options.iterations, 1, 1, 30, 'iterations'),
+    instruction: options.instruction ?? (multiStep ? CALCULATOR_INSTRUCTION : CALCULATOR_SINGLE_STEP_INSTRUCTION),
     model,
     targetTitle: options.targetTitle ?? CALCULATOR_TARGET_TITLE,
-    multiStep: options.multiStep ?? true,
-    mediaIncluded: options.mediaIncluded === true,
-    captureMedia: options.captureMedia ?? true,
+    multiStep,
+    mediaIncluded: bucketMedia ?? options.mediaIncluded === true,
+    captureMedia: options.captureMedia ?? (latencyBucket === 'model-text' ? false : true),
     fullUiaTree,
     require34: options.require34 ?? fullUiaTree,
-    expectedSteps: integer(options.expectedSteps, 4, 1, 8, 'expectedSteps'),
-    maxRounds: integer(options.maxRounds, 4, 1, 8, 'maxRounds'),
+    expectedSteps,
+    maxRounds,
     captureIntervalMs: boundedNumber(options.captureIntervalMs, 1000 / 30, -1, 60_000, 'captureIntervalMs'),
     minInferenceIntervalMs: integer(options.minInferenceIntervalMs, 0, 0, 60_000, 'minInferenceIntervalMs'),
     timeoutMs: integer(options.timeoutMs, 60_000, 100, 300_000, 'timeoutMs'),
     quiesceMs: integer(options.quiesceMs, 250, 0, 10_000, 'quiesceMs'),
     includePrompts: options.includePrompts === true,
+    warmupIterations: integer(options.warmupIterations, 0, 0, 3, 'warmupIterations'),
+    latencyBucket,
   };
 }
 
@@ -885,7 +1071,7 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
     if (reason) throw staleError(reason);
   }));
   const instrumented = instrumentExecutor(executor, context);
-  const model = driver.createModel({ multiStep: options.multiStep, hooks: context.modelHooks() });
+  const model = driver.createModel({ multiStep: options.multiStep, hooks: context.modelHooks(), latencyBucket: options.latencyBucket });
   const controllers: AbortController[] = [];
   let nativeFenceTripped = false;
   try {
@@ -913,6 +1099,9 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
         // Deliberately no executor call in this loop: this is the baseline.
       }
       if (!done) throw new Error('Sequential model stream ended without a successful done/EOF event');
+      if (!options.multiStep && drafts.filter((draft) => draft.type !== 'need_vision').length > 1) {
+        throw new Error('Single-step benchmark received more than one executable command; no input was dispatched');
+      }
 
       // Buffer and fence the complete response before the first handoff. Only a
       // capture immediately following an acknowledged click may rebase successors;
@@ -1046,7 +1235,7 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
     if (reason) throw staleError(reason);
   }));
   const instrumented = instrumentExecutor(executor, context);
-  const model = driver.createModel({ multiStep: options.multiStep, hooks: context.modelHooks() });
+  const model = driver.createModel({ multiStep: options.multiStep, hooks: context.modelHooks(), latencyBucket: options.latencyBucket });
   let postActionCaptureBusy = false;
   let activeCapture: Promise<void> | null = null;
   const observedModel: ModelAdapter = {
@@ -1158,29 +1347,102 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
   }
 }
 
-export function summarizeRealRuns(runs: RealBenchmarkRun[]): RealBenchmarkAggregate {
-  const values = runs.map((run) => run.firstActionMs).filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0);
-  const sorted = [...values].sort((a, b) => a - b);
-  const percentile = (p: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))] : null;
+function finiteLatency(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function hasOwn(run: RealBenchmarkRun, field: string): boolean {
+  return Object.prototype.hasOwnProperty.call(run, field);
+}
+
+function metricValue(run: RealBenchmarkRun, metric: 'timeToFirstCommandMs' | 'finalIntentToActionMs'): number | null {
+  if (metric === 'timeToFirstCommandMs') return finiteLatency(run.timeToFirstCommandMs);
+  // Artifacts written before the explicit field was introduced remain readable;
+  // a present null/invalid new field never falls back to a different measurement.
+  return finiteLatency(hasOwn(run, 'finalIntentToActionMs') ? run.finalIntentToActionMs : run.firstActionMs);
+}
+
+function completePlannedTrials(runs: RealBenchmarkRun[], plannedTrials: number): boolean {
+  if (runs.length !== plannedTrials) return false;
+  const ids = new Set(runs.map((run) => run.trial));
+  return ids.size === plannedTrials && runs.every((run) =>
+    Number.isInteger(run.trial) && run.trial >= 0 && run.trial < plannedTrials);
+}
+
+function unverifiedPlannedOutcomes(runs: RealBenchmarkRun[], plannedTrials: number): number {
+  const byTrial = new Map<number, RealBenchmarkRun>();
+  for (const run of runs) {
+    if (Number.isInteger(run.trial) && run.trial >= 0 && run.trial < plannedTrials && !byTrial.has(run.trial)) {
+      byTrial.set(run.trial, run);
+    }
+  }
+  let count = 0;
+  for (let trial = 0; trial < plannedTrials; trial += 1) {
+    const run = byTrial.get(trial);
+    if (!run || run.taskComplete === null || run.taskComplete === undefined) count += 1;
+  }
+  return count;
+}
+
+export function summarizeBenchmarkMetric(
+  runs: RealBenchmarkRun[],
+  plannedTrials: number,
+  metric: 'timeToFirstCommandMs' | 'finalIntentToActionMs',
+): BenchmarkMetricSummary {
+  if (!Number.isInteger(plannedTrials) || plannedTrials < 0) throw new Error('plannedTrials must be a nonnegative integer');
+  const values = runs.map((run) => metricValue(run, metric)).filter((value): value is number => value !== null).sort((a, b) => a - b);
+  const percentile = (p: number) => values.length ? values[Math.min(values.length - 1, Math.max(0, Math.ceil((p / 100) * values.length) - 1))] : null;
+  const completeCoverage = completePlannedTrials(runs, plannedTrials) && values.length === plannedTrials;
+  const emptyPlan = plannedTrials === 0 && runs.length === 0;
+  const percentileCoverage: BenchmarkPercentileCoverage = emptyPlan ? 'empty' : values.length === 0 ? 'unavailable' : completeCoverage ? 'complete' : 'partial';
+  const p95Ms = percentile(95);
+  const under1sPassRate = plannedTrials ? values.filter((value) => value < 1000).length / plannedTrials : null;
+  return {
+    plannedTrials,
+    validSamples: values.length,
+    meanMs: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
+    p50Ms: percentile(50),
+    p95Ms,
+    under1sPassRate,
+    under1sPercentage: under1sPassRate === null ? null : under1sPassRate * 100,
+    completeCoverage,
+    percentileCoverage,
+    gatePassed: emptyPlan ? null : !completeCoverage ? false : p95Ms !== null && p95Ms < 1000,
+  };
+}
+
+export function summarizeRealRuns(
+  runs: RealBenchmarkRun[],
+  plannedTrials = runs.length,
+  cohort: BenchmarkCohortGateInput = { declaredBucket: null, homogeneous: false },
+): RealBenchmarkAggregate {
+  if (!Number.isInteger(plannedTrials) || plannedTrials < 0) throw new Error('plannedTrials must be a nonnegative integer');
+  const timeToFirstCommand = summarizeBenchmarkMetric(runs, plannedTrials, 'timeToFirstCommandMs');
+  const finalIntentToAction = summarizeBenchmarkMetric(runs, plannedTrials, 'finalIntentToActionMs');
   const tokenValue = (run: RealBenchmarkRun) => run.usage.totalTokens ?? run.usage.totalTokenCount;
   const totalTokens = runs.reduce((sum, run) => sum + (typeof tokenValue(run) === 'number' && Number.isFinite(tokenValue(run)) ? Number(tokenValue(run)) : 0), 0);
-  const p95Ms = percentile(95);
-  const latencyGatePassed = runs.length === 0 ? null :
-    values.length !== runs.length ? false : p95Ms !== null && p95Ms < 1000;
+  const coverage = completePlannedTrials(runs, plannedTrials);
+  const emptyPlan = plannedTrials === 0 && runs.length === 0;
+  const cohortGatePassed = emptyPlan ? null : coverage && cohort.declaredBucket !== null && cohort.homogeneous;
   return {
+    timeToFirstCommand,
+    finalIntentToAction,
+    cohortGatePassed,
+    subSecondGatePassed: emptyPlan ? null : cohortGatePassed === true && timeToFirstCommand.gatePassed === true && finalIntentToAction.gatePassed === true,
     trials: runs.length,
-    validLatencySamples: values.length,
-    meanMs: values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null,
-    medianMs: percentile(50),
-    p95Ms,
-    latencyGatePassed,
-    under1sPassRate: runs.length ? values.filter((value) => value < 1000).length / runs.length : null,
+    plannedTrials,
+    validLatencySamples: finalIntentToAction.validSamples,
+    meanMs: finalIntentToAction.meanMs,
+    medianMs: finalIntentToAction.p50Ms,
+    p95Ms: finalIntentToAction.p95Ms,
+    latencyGatePassed: finalIntentToAction.gatePassed,
+    under1sPassRate: finalIntentToAction.under1sPassRate,
     totalTokens,
-    usageComplete: runs.length > 0 && runs.every((run) => typeof tokenValue(run) === 'number' && Number.isFinite(tokenValue(run))),
+    usageComplete: plannedTrials > 0 && coverage && runs.every((run) => typeof tokenValue(run) === 'number' && Number.isFinite(tokenValue(run))),
     successfulClicks: runs.reduce((sum, run) => sum + run.successfulClicks, 0),
     acknowledgedStepsCompleteTrials: runs.filter((run) => run.acknowledgedStepsComplete).length,
     taskCompleteTrials: runs.filter((run) => run.taskComplete === true).length,
-    outcomeUnverifiedTrials: runs.filter((run) => run.taskComplete === null).length,
+    outcomeUnverifiedTrials: unverifiedPlannedOutcomes(runs, plannedTrials),
   };
 }
 
@@ -1197,59 +1459,113 @@ export function evaluateBenchmarkEvidence(
   result: RealBenchmarkResult,
   options: { vision?: boolean; fullUia?: boolean },
 ): BenchmarkEvidenceGates {
-  const completeRunSet = result.runs.length > 0 && result.runs.length === result.iterations;
+  const completeRunSet = result.runs.length > 0 && completePlannedTrials(result.runs, result.iterations);
   const acknowledgementGatePassed = result.ok && completeRunSet &&
     result.runs.every((run) => run.acknowledgedStepsComplete);
-  const visionEvidencePassed = !options.vision || (completeRunSet && result.runs.every((run) => {
+  const visionRequired = options.vision === true || result.latencyBucket === 'model-vision' || result.mediaIncluded === true;
+  const visionEvidencePassed = !visionRequired || (completeRunSet && result.runs.every((run) => {
     const captureHashes = new Set(run.captures.map((capture) => capture.native?.jpeg?.sha256).filter((hash): hash is string => Boolean(hash)));
     return run.providerRequests.length > 0 && run.providerRequests.every((request) =>
       request.mediaIncluded === true && request.route === 'vision' &&
       typeof request.mediaSha256 === 'string' && captureHashes.has(request.mediaSha256));
   }));
-  const fullUiaEvidencePassed = !options.fullUia || (completeRunSet && result.runs.every((run) =>
+  const fullUiaRequired = options.fullUia === true || result.fullUiaTree === true || result.require34 === true;
+  const fullUiaEvidencePassed = !fullUiaRequired || (completeRunSet && result.runs.every((run) =>
     run.captures.length > 0 && run.captures.every((capture) =>
       capture.native?.fullUiaTree === true && capture.native.snapshotTruncated === false &&
       capture.native.eligibleAllowlistedCount === 34) &&
     run.prompts.length > 0 && run.prompts.every((prompt) =>
       prompt.eligibleCount === 34 && prompt.targetCount === 34)));
-  const jpegEvidencePassed = completeRunSet && result.runs.every((run) =>
+  // Text-only single-step runs deliberately capture no JPEG. Older artifacts
+  // with no captureMedia declaration retain the previous JPEG requirement.
+  const jpegRequired = visionRequired || result.captureMedia !== false;
+  const jpegEvidencePassed = !jpegRequired || (completeRunSet && result.runs.every((run) =>
     run.captures.length > 0 && run.captures.every((capture) =>
-      Boolean(capture.native?.jpeg) && Number(capture.mediaBytes) > 0));
+      Boolean(capture.native?.jpeg) && Number(capture.mediaBytes) > 0)));
+  const cohortEvidencePassed = result.latencyBucket == null ||
+    (result.cohort?.homogeneous === true && result.aggregate.cohortGatePassed === true);
   return {
     acknowledgementGatePassed,
     visionEvidencePassed,
     fullUiaEvidencePassed,
     jpegEvidencePassed,
-    technicalGatePassed: result.contract !== null && acknowledgementGatePassed && visionEvidencePassed && fullUiaEvidencePassed && jpegEvidencePassed,
+    technicalGatePassed: result.contract !== null && acknowledgementGatePassed && visionEvidencePassed && fullUiaEvidencePassed && jpegEvidencePassed && cohortEvidencePassed,
+  };
+}
+
+function cohortReport(runs: RealBenchmarkRun[], options: NormalizedBenchmarkOptions): RealBenchmarkCohortReport {
+  const observedOrigins = [...new Set(runs.flatMap((run) => run.observedOrigins ?? []))].sort();
+  const observedRoutes = [...new Set(runs.flatMap((run) => run.observedRoutes ?? []))].sort();
+  const expectedRoute = options.latencyBucket === 'model-text' ? 'text' : options.latencyBucket === 'model-vision' ? 'vision' : null;
+  const expectedMedia = options.latencyBucket === 'model-vision';
+  const homogeneous = options.latencyBucket !== null && runs.length > 0 && runs.every((run) =>
+    (run.observedOrigins ?? []).length > 0 && (run.observedOrigins ?? []).every((origin) => origin === 'model') &&
+    (run.observedRoutes ?? []).length > 0 && (run.observedRoutes ?? []).every((route) => route === expectedRoute) &&
+    run.providerRequests.length > 0 && run.providerRequests.every((request) =>
+      request.route === expectedRoute && request.mediaIncluded === expectedMedia) &&
+    run.actions.some((action) => action.ok === true && action.type === 'click' && action.origin === 'model' && action.route === expectedRoute) &&
+    run.actions.every((action) => action.origin === 'model' && action.route === expectedRoute));
+  return {
+    declaredBucket: options.latencyBucket,
+    plannedTrials: options.iterations,
+    completedTrials: runs.length,
+    observedOrigins,
+    observedRoutes,
+    localCommandCount: runs.reduce((sum, run) => sum + (run.localCommandCount ?? 0), 0),
+    modelCommandCount: runs.reduce((sum, run) => sum + (run.modelCommandCount ?? 0), 0),
+    homogeneous,
+    localRouterExercised: false,
   };
 }
 
 export async function runRealBenchmark(driver: BenchmarkDriver, rawOptions: RealBenchmarkOptions): Promise<RealBenchmarkResult> {
   const options = normalizeOptions(rawOptions);
   const runs: RealBenchmarkRun[] = [];
+  const warmupRuns: RealBenchmarkRun[] = [];
   let contract: BenchmarkContract | null = null;
+  let executedTrials = 0;
+  let stop = false;
+  const executeTrial = async (phase: RealBenchmarkPhase, trial: number): Promise<void> => {
+    const context = new TrialContext(trial, options, Date.now, phase, executedTrials === 0);
+    executedTrials += 1;
+    try {
+      if (options.mode === 'sequential') await runSequentialTrial(driver, context);
+      else await runConcurrentTrial(driver, context);
+    } catch (error) {
+      context.error(error);
+    }
+    context.validateDeclaredCohort();
+    const run = context.finalize();
+    if (phase === 'warmup') warmupRuns.push(run);
+    else runs.push(run);
+    // Do not repeatedly send provider/input requests after any unsuccessful
+    // trial (including a no-click warm-up). Unrun planned trials remain absent
+    // and therefore fail coverage rather than disappearing from the denominator.
+    if (!run.ok) stop = true;
+  };
   try {
-    contract = driver.contract?.(options.multiStep) ?? null;
-    for (let trial = 0; trial < options.iterations; trial += 1) {
-      const context = new TrialContext(trial, options, Date.now);
-      try {
-        if (options.mode === 'sequential') await runSequentialTrial(driver, context);
-        else await runConcurrentTrial(driver, context);
-      } catch (error) {
-        context.error(error);
-      }
-      runs.push(context.finalize());
-      // Do not repeatedly send provider/input requests after a failed trial.
-      if (context.errors.length > 0) break;
+    contract = driver.contract?.(options.multiStep, options.latencyBucket) ?? null;
+    for (let trial = 0; trial < options.warmupIterations && !stop; trial += 1) {
+      await executeTrial('warmup', trial);
+    }
+    for (let trial = 0; trial < options.iterations && !stop; trial += 1) {
+      await executeTrial('measured', trial);
     }
   } finally {
     await driver.close();
   }
-  const aggregate = summarizeRealRuns(runs);
+  const cohort = cohortReport(runs, options);
+  const warmupCohort = cohortReport(warmupRuns, { ...options, iterations: options.warmupIterations });
+  const aggregate = summarizeRealRuns(runs, options.iterations, cohort);
+  const warmupAggregate = summarizeRealRuns(warmupRuns, options.warmupIterations, warmupCohort);
+  const coldRun = warmupRuns[0] ?? runs[0] ?? null;
+  const endpointHost = typeof contract?.adapter.endpointHost === 'string' ? contract.adapter.endpointHost : 'unknown';
+  const endpointRegion = typeof contract?.adapter.endpointLocation === 'string' ? contract.adapter.endpointLocation : null;
+  const warmupComplete = warmupRuns.length === options.warmupIterations && warmupRuns.every((run) => run.ok);
   return {
     kind: 'cuebolt-real-benchmark-v1',
     mode: options.mode,
-    ok: runs.length === options.iterations && runs.every((run) => run.ok),
+    ok: warmupComplete && runs.length === options.iterations && runs.every((run) => run.ok),
     model: options.model,
     instruction: options.instruction,
     targetTitle: options.targetTitle,
@@ -1260,17 +1576,39 @@ export async function runRealBenchmark(driver: BenchmarkDriver, rawOptions: Real
     require34: options.require34,
     expectedSteps: options.expectedSteps,
     iterations: options.iterations,
+    warmupIterations: options.warmupIterations,
+    latencyBucket: options.latencyBucket,
+    endpoint: contract ? { host: endpointHost, region: endpointRegion } : null,
+    cohort,
+    metricDefinitions: {
+      timeToFirstCommandMs: 'final intent timestamp after initial capture to first executable parsed command; missing/invalid clocks are null',
+      finalIntentToActionMs: 'final intent timestamp after initial capture to first successful native click acknowledgement; raw precision; legacy firstActionMs aliases this field',
+      providerRequestTimeToFirstCommandMs: 'provider request startedAt to first parsed provider command, retained only inside providerRequests; not substituted for benchmark timeToFirstCommandMs or TTFT',
+    },
+    coldStartup: coldRun ? {
+      phase: coldRun.phase,
+      trial: coldRun.trial,
+      totalMs: coldRun.totalMs,
+      timeToFirstCommandMs: coldRun.timeToFirstCommandMs,
+      finalIntentToActionMs: coldRun.finalIntentToActionMs,
+      includedInMeasuredAggregate: coldRun.phase === 'measured',
+    } : null,
     taskSuccessVerified: false,
     contract,
     runs,
+    warmupRuns,
     aggregate,
+    warmupAggregate,
     notes: [
       'Real driver only: no ScriptedModel, DemoWorld, coordinate click, or virtual executor fallback.',
-      'Sequential buffers the complete NDJSON response before executor handoff, then re-captures and re-fences before each buffered command; concurrent dispatches validated commands as their JSON objects close.',
-      'firstActionMs is final intent timestamp (after initial capture) to first explicit successful native executor acknowledgement; acknowledgement is not verified Calculator task success.',
+      'Sequential buffers the complete response before executor handoff, then re-captures and re-fences before each buffered command; concurrent dispatches validated commands as their JSON objects close. Single-step mode is sequential-only and rejects multiple executable commands before input.',
+      'timeToFirstCommandMs is final intent timestamp (after initial capture) to the first executable parsed command; it is not provider TTFT or the adapter request-scoped timeToFirstCommandMs. finalIntentToActionMs and legacy firstActionMs are final intent to first explicit successful native click acknowledgement, with raw precision.',
+      'Initial capture/helper startup is excluded from both final-intent metrics but included in totalMs. The first executed run is marked coldStartup; warm-up runs are stored separately and never silently removed from the artifact. A fresh provider adapter is created per trial, so warm-up does not prove a reused warm provider connection.',
       'taskComplete is null and taskSuccessVerified is false unless an independent outcome label is added later; acknowledgedStepsComplete is only a planned-click count.',
-      'under1sPassRate uses all trials as its denominator, so a failed/no-action trial is not a pass. Percentiles use nearest rank.',
-      'latencyGatePassed is null only for zero trials, false when any trial lacks a finite nonnegative first-action sample or nearest-rank p95 >= 1,000 ms, and true only with complete coverage and p95 < 1,000 ms. It is separate from technical evidence and task-success gates.',
+      'under1sPassRate and under1sPercentage use all planned measured trials as their denominator, so failed, missing, and no-action trials are not passes. Percentiles use nearest rank over valid samples and never replace the coverage gate; percentileCoverage marks empty/unavailable/partial/complete distributions. outcomeUnverifiedTrials includes unrun planned trials.',
+      'cohortGatePassed requires a declared homogeneous complete cohort with raw provider/command route/origin evidence and a successful model click; it does not verify application outcome.',
+      'latencyGatePassed covers finalIntentToActionMs; subSecondGatePassed requires a declared homogeneous complete cohort plus both requested metrics with complete planned coverage and nearest-rank p95 strictly < 1,000 ms. Unbucketed/mixed-route artifacts cannot pass the combined gate. Null means a genuinely empty plan with no runs, not zero latency; zero planned trials with actual runs is malformed and fails. Technical evidence and task-success gates remain separate.',
+      'Declared model-text/model-vision buckets are checked against actual provider and command route/origin metadata. This real CLI does not install LocalCommandRouter; local/unknown origins fail closed rather than entering a model aggregate, and no local performance cohort is fabricated.',
       'totalTokens sums reported provider usage; usageComplete=false means the total is a lower bound, not an exact session total.',
       'External UI/intent changes invalidate remaining multi-step commands. A trusted capture immediately after an acknowledged click may atomically rebase successors by unique original UIA identity; target metadata, bounds, foreground, allowlist, or completeness mismatches still drop the whole remainder.',
       'GenerateContent is stateless; no Interactions API server-side conversation store is used. HTTP 503 UNAVAILABLE receives at most one short-backoff retry before any command emission.',

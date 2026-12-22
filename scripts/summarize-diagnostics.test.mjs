@@ -142,3 +142,29 @@ test('diagnostics summary refuses to pool explicit DeepSeek with legacy Gemini e
   assert.match(result.stderr, /Mixed provider evidence \(gemini and deepseek\)/);
   assert.match(result.stderr, /summarize each provider separately/);
 });
+
+test('diagnostics summary passes DeepSeek text, vision, and fast-path gates without any Gemini samples', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-deepseek-gates-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const timings = [
+    { ...action('deepseek-text-1', 1000, 820), route: 'text' },
+    { ...action('deepseek-text-2', 1100, 880), route: 'text' },
+    { ...action('deepseek-vision-1', 2000, 910), route: 'vision' },
+    { ...action('deepseek-vision-2', 2100, 960), route: 'vision' },
+    { ...action('deepseek-fast-1', 3000, 55), route: 'fast-path' },
+    { ...action('deepseek-fast-2', 3100, 60), route: 'fast-path' },
+  ];
+  writeFileSync(join(directory, 'deepseek-live.json'), JSON.stringify(providerPayload('deepseek', timings)));
+  const result = JSON.parse(execFileSync(process.execPath, [script, directory], { encoding: 'utf8' }));
+  assert.equal(result.provider, 'deepseek');
+  assert.deepEqual(result.providerCohorts, ['deepseek']);
+  assert.equal(result.acceptanceGate.deepseekText, true);
+  assert.equal(result.acceptanceGate.deepseekVision, true);
+  assert.equal(result.acceptanceGate.fastPathUnder80Ms, true);
+  assert.equal(result.acceptanceGate.geminiText, null, 'Gemini gates are not required for a DeepSeek cohort');
+  assert.equal(result.acceptanceGate.geminiVision, null, 'Gemini gates are not required for a DeepSeek cohort');
+  assert.equal(result.unclassifiedClickCount, 0);
+  assert.equal(result.concurrentSuccessfulClicksByRoute.fastPath.finalIntentToAction.p95Ms, 60);
+  assert.equal(result.concurrentSuccessfulClicksByRoute.deepseekText.finalIntentToAction.p95Ms, 880);
+  assert.equal(result.concurrentSuccessfulClicksByRoute.deepseekVision.finalIntentToAction.p95Ms, 960);
+});

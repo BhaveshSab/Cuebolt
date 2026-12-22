@@ -166,7 +166,14 @@ async function writeResult(result: RealBenchmarkResult, out: string): Promise<{ 
     {
       kind: 'cuebolt-real-benchmark-jsonl-header-v1',
       mode: result.mode,
+      provider: result.provider,
       model: result.model,
+      providerSettings: {
+        thinking: (result.contract?.adapter as Record<string, unknown> | undefined)?.thinking ?? null,
+        reasoningEffort: (result.contract?.adapter as Record<string, unknown> | undefined)?.reasoningEffort ?? null,
+        imageDetail: (result.contract?.adapter as Record<string, unknown> | undefined)?.imageDetail ?? null,
+        endpointHost: (result.contract?.adapter as Record<string, unknown> | undefined)?.endpointHost ?? null,
+      },
       instruction: result.instruction,
       targetTitle: result.targetTitle,
       multiStep: result.multiStep,
@@ -202,6 +209,7 @@ async function main(): Promise<void> {
     console.log('Usage: npm run benchmark:real -- --mode=sequential|concurrent [--multi-step|--single-step] [--vision] [--warmups=2] [--iterations=30] [--instruction=text] [--full-uia] [--allow-unattended-input] [--out=path.json]');
     console.log('Multi-step remains the default for paired sequential/concurrent comparisons. Single-step is sequential-only, defaults to Click 1, and declares a model-text or model-vision cohort.');
     console.log('Warm-ups are real declared runs stored separately; use 2–3 warmups followed by 20–30 measured trials for the sub-second protocol. No local-router cohort is synthesized.');
+    console.log('AGENT_MODEL_PROVIDER=deepseek is supported: DEEPSEEK_MODEL and DEEPSEEK_THINKING must be set explicitly; single-step runs require AGENT_MULTI_STEP=false.');
     return;
   }
   if (benchmarkDryRunRequested()) {
@@ -209,36 +217,70 @@ async function main(): Promise<void> {
   }
   const config = loadBenchmarkConfig();
   if (config.dryRun) throw new Error('Real benchmark configuration must be live; refusing a dry-run measurement');
-  if (selectedProvider(config) !== 'gemini') {
-    throw new Error('The standalone real benchmark is Gemini-locked; interactive DeepSeek selection must not be relabeled as benchmark evidence');
-  }
+  const provider = selectedProvider(config);
   if (process.platform !== 'win32') throw new Error('The real benchmark requires Windows and the published Cuebolt.WindowsAgent.exe; no virtual fallback is available');
-  if (cli.options.multiStep === false && config.gemini.multiStep === true) {
-    throw new Error('Single-step runs require GEMINI_MULTI_STEP=false; refusing to mix provider prompt modes');
-  }
-  const configuredModel = config.gemini.model.replace(/^models\//i, '');
-  if (configuredModel !== REAL_BENCHMARK_MODEL) throw new Error(`GEMINI_MODEL must be exactly ${REAL_BENCHMARK_MODEL} for this comparison`);
-  if (!config.gemini.apiKey && !config.gemini.accessToken) throw new Error('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN is required');
   if (!config.windowsAgentPath) throw new Error('WINDOWS_AGENT_PATH is required');
   if (!config.allowedTargets.length) throw new Error('AGENT_ALLOWED_TARGETS is required; the benchmark never expands the allowlist');
   if (config.requireApproval || !cli.allowUnattendedInput) {
     throw new Error('Automated input requires both AGENT_REQUIRE_APPROVAL=false and the explicit --allow-unattended-input flag on a dedicated Calculator desktop');
   }
-  const driver = new RealBenchmarkDriver({
-    gemini: {
-      ...config.gemini,
-      model: REAL_BENCHMARK_MODEL,
-      mediaMode: cli.vision ? 'always' : config.gemini.mediaMode,
-      multiStep: cli.options.multiStep,
-    },
-    windowsAgentPath: config.windowsAgentPath,
-    allowedTargets: config.allowedTargets,
-    requireApproval: false,
-    fullUiaTree: cli.fullUia,
-    require34: cli.fullUia,
-    targetTitle: CALCULATOR_TARGET_TITLE,
+  let driver: RealBenchmarkDriver;
+  let benchmarkModel: string;
+  if (provider === 'deepseek') {
+    const deepseek = config.deepseek;
+    if (!deepseek) throw new Error('DeepSeek provider settings are missing');
+    if (!deepseek.apiKey) throw new Error('DEEPSEEK_API_KEY is required for the DeepSeek real benchmark');
+    if (!deepseek.model) throw new Error('DEEPSEEK_MODEL must be set explicitly for the DeepSeek real benchmark; no model alias is chosen');
+    if (!deepseek.thinking) throw new Error('DEEPSEEK_THINKING must be explicitly enabled or disabled for the DeepSeek real benchmark');
+    if (deepseek.thinking === 'enabled' && !deepseek.reasoningEffort) throw new Error('DEEPSEEK_REASONING_EFFORT is required when DEEPSEEK_THINKING=enabled');
+    if (cli.options.multiStep === false && config.runtime?.multiStep === true) {
+      throw new Error('Single-step DeepSeek runs require AGENT_MULTI_STEP=false; refusing to mix provider prompt modes');
+    }
+    benchmarkModel = deepseek.model;
+    driver = new RealBenchmarkDriver({
+      provider: 'deepseek',
+      deepseek: {
+        ...deepseek,
+        model: benchmarkModel,
+        mediaMode: cli.vision ? 'always' : deepseek.mediaMode,
+        multiStep: cli.options.multiStep,
+      },
+      windowsAgentPath: config.windowsAgentPath,
+      allowedTargets: config.allowedTargets,
+      requireApproval: false,
+      fullUiaTree: cli.fullUia,
+      require34: cli.fullUia,
+      targetTitle: CALCULATOR_TARGET_TITLE,
+    });
+  } else {
+    if (cli.options.multiStep === false && config.gemini.multiStep === true) {
+      throw new Error('Single-step runs require GEMINI_MULTI_STEP=false; refusing to mix provider prompt modes');
+    }
+    const configuredModel = config.gemini.model.replace(/^models\//i, '');
+    if (configuredModel !== REAL_BENCHMARK_MODEL) throw new Error(`GEMINI_MODEL must be exactly ${REAL_BENCHMARK_MODEL} for this comparison`);
+    if (!config.gemini.apiKey && !config.gemini.accessToken) throw new Error('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN is required');
+    benchmarkModel = REAL_BENCHMARK_MODEL;
+    driver = new RealBenchmarkDriver({
+      provider: 'gemini',
+      gemini: {
+        ...config.gemini,
+        model: REAL_BENCHMARK_MODEL,
+        mediaMode: cli.vision ? 'always' : config.gemini.mediaMode,
+        multiStep: cli.options.multiStep,
+      },
+      windowsAgentPath: config.windowsAgentPath,
+      allowedTargets: config.allowedTargets,
+      requireApproval: false,
+      fullUiaTree: cli.fullUia,
+      require34: cli.fullUia,
+      targetTitle: CALCULATOR_TARGET_TITLE,
+    });
+  }
+  const result = await runRealBenchmark(driver, {
+    ...cli.options,
+    provider,
+    model: benchmarkModel,
   });
-  const result = await runRealBenchmark(driver, cli.options);
   const paths = await writeResult(result, cli.out);
   const gates = evaluateBenchmarkEvidence(result, { vision: cli.vision, fullUia: cli.fullUia });
   console.log(JSON.stringify({
@@ -246,6 +288,8 @@ async function main(): Promise<void> {
     ...gates,
     taskSuccessVerified: false,
     ...paths,
+    provider: result.provider,
+    model: result.model,
     endpoint: result.endpoint,
     cohort: result.cohort,
     coldStartup: result.coldStartup,

@@ -34,15 +34,25 @@ import type {
   ScreenFrame,
 } from '../src/engine/types';
 import {
-  accumulateGeminiUsage,
   GeminiModelAdapter,
   isOfficialVertexHostname,
   vertexLocationFromHostname,
   type GeminiAdapterOptions,
-  type GeminiPromptDiagnostic,
-  type GeminiRequestTiming,
-  type GeminiUsage,
 } from './GeminiModelAdapter';
+import {
+  DeepSeekModelAdapter,
+  type DeepSeekAdapterOptions,
+  type DeepSeekImageDetail,
+} from './DeepSeekModelAdapter';
+import {
+  accumulateProviderUsage,
+  type DeepSeekReasoningEffort,
+  type DeepSeekThinking,
+  type ModelProvider,
+  type ProviderPromptDiagnostic,
+  type ProviderRequestTiming,
+  type ProviderUsage,
+} from './ProviderTelemetry';
 import {
   WindowsNativeExecutor,
   type ApprovalHandler,
@@ -50,6 +60,7 @@ import {
 } from './Executors';
 
 export const REAL_BENCHMARK_MODEL = 'gemini-3.5-flash-lite';
+/** DeepSeek model IDs are never defaulted or aliased; the operator selects DEEPSEEK_MODEL explicitly. */
 export const CALCULATOR_INSTRUCTION = 'Click 1, then plus, then 2, then equals';
 export const CALCULATOR_SINGLE_STEP_INSTRUCTION = 'Click 1';
 export const CALCULATOR_TARGET_TITLE = 'Calculator';
@@ -100,9 +111,9 @@ function digest(value: unknown): string {
 export type RealBenchmarkMode = 'sequential' | 'concurrent';
 
 export interface BenchmarkModelHooks {
-  onPrompt?: (diagnostic: GeminiPromptDiagnostic) => void;
-  onTiming?: (timing: GeminiRequestTiming) => void;
-  onUsage?: (usage: GeminiUsage) => void;
+  onPrompt?: (diagnostic: ProviderPromptDiagnostic) => void;
+  onTiming?: (timing: ProviderRequestTiming) => void;
+  onUsage?: (usage: ProviderUsage) => void;
 }
 
 export interface BenchmarkExecutorHooks {
@@ -111,6 +122,7 @@ export interface BenchmarkExecutorHooks {
 }
 
 export interface BenchmarkContract {
+  provider?: ModelProvider;
   allowlistSha256: string;
   allowlistCount: number;
   adapterSha256: string;
@@ -157,7 +169,9 @@ export interface BenchmarkCaptureEvidence {
 export type BenchmarkScreenFrame = ScreenFrame & { benchmarkCapture?: BenchmarkCaptureEvidence };
 
 export interface RealBenchmarkDriverOptions {
-  gemini: GeminiAdapterOptions;
+  provider?: ModelProvider;
+  gemini?: GeminiAdapterOptions;
+  deepseek?: DeepSeekAdapterOptions;
   windowsAgentPath: string;
   allowedTargets: string[];
   requireApproval?: boolean;
@@ -190,6 +204,10 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
     this.fullUiaTree = options.fullUiaTree === true;
     this.require34 = options.require34 === true;
     this.targetTitle = options.targetTitle ?? CALCULATOR_TARGET_TITLE;
+    const provider = options.provider ?? 'gemini';
+    if (provider !== 'gemini' && provider !== 'deepseek') throw new Error(`Unsupported benchmark provider: ${String(provider)}`);
+    if (provider === 'deepseek' && !options.deepseek) throw new Error('DeepSeek benchmark driver requires DeepSeek adapter options');
+    if (provider === 'gemini' && !options.gemini) throw new Error('Gemini benchmark driver requires Gemini adapter options');
     if (new Set(this.allowedTargets).size !== this.allowedTargets.length) {
       throw new Error('Real benchmark allowlist entries must be unique');
     }
@@ -212,7 +230,45 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
   }
 
   contract(multiStep: boolean, latencyBucket: RealBenchmarkLatencyBucket | null = null): BenchmarkContract {
-    const gemini = this.options.gemini;
+    const provider = this.options.provider ?? 'gemini';
+    const common = {
+      allowlistSha256: digest(this.allowedTargets),
+      allowlistCount: this.allowedTargets.length,
+      native: {
+        protocol: 1 as const,
+        requireApproval: this.options.requireApproval === true,
+        fullUiaTree: this.fullUiaTree,
+      },
+    };
+    if (provider === 'deepseek') {
+      const deepseek = this.options.deepseek!;
+      const baseUrl = deepseek.baseUrl ?? 'https://api.deepseek.com';
+      const endpointHost = new URL(baseUrl).hostname.toLowerCase();
+      const adapter = {
+        provider: 'deepseek',
+        model: deepseek.model,
+        baseUrlSha256: digest(baseUrl),
+        endpointHost,
+        endpointLocation: null,
+        authMode: deepseek.apiKey ? 'apiKey' : 'missing',
+        thinking: deepseek.thinking ?? null,
+        reasoningEffort: deepseek.thinking === 'enabled' ? (deepseek.reasoningEffort ?? null) : null,
+        imageDetail: deepseek.imageDetail ?? null,
+        mediaMode: latencyBucket === 'model-text' ? 'never' : latencyBucket === 'model-vision' ? 'always' : deepseek.mediaMode ?? 'auto',
+        latencyBucket,
+        maxOutputTokens: deepseek.maxOutputTokens ?? null,
+        elementLimit: deepseek.elementLimit ?? 50,
+        transport: 'openai-compatible-sse',
+        multiStep,
+      };
+      return {
+        provider: 'deepseek',
+        ...common,
+        adapterSha256: digest(adapter),
+        adapter,
+      };
+    }
+    const gemini = this.options.gemini!;
     const baseUrl = gemini.baseUrl ?? 'https://generativelanguage.googleapis.com';
     const endpointHost = new URL(baseUrl).hostname.toLowerCase();
     const officialVertex = isOfficialVertexHostname(endpointHost);
@@ -225,6 +281,7 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
       ? (configuredLocation ?? hostnameLocation ?? 'global')
       : null;
     const adapter = {
+      provider: 'gemini',
       model: REAL_BENCHMARK_MODEL,
       baseUrlSha256: digest(baseUrl),
       endpointHost,
@@ -247,24 +304,36 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
       multiStep,
     };
     return {
-      allowlistSha256: digest(this.allowedTargets),
-      allowlistCount: this.allowedTargets.length,
+      provider: 'gemini',
+      ...common,
       adapterSha256: digest(adapter),
       adapter,
-      native: {
-        protocol: 1,
-        requireApproval: this.options.requireApproval === true,
-        fullUiaTree: this.fullUiaTree,
-      },
     };
   }
 
   createModel({ multiStep, hooks, latencyBucket = null }: { multiStep: boolean; hooks: BenchmarkModelHooks; latencyBucket?: RealBenchmarkLatencyBucket | null }): ModelAdapter {
+    const provider = this.options.provider ?? 'gemini';
+    const mediaMode = latencyBucket === 'model-text' ? 'never' : latencyBucket === 'model-vision' ? 'always' : undefined;
+    if (provider === 'deepseek') {
+      const deepseek = this.options.deepseek!;
+      const model = new DeepSeekModelAdapter({
+        ...deepseek,
+        mediaMode: mediaMode ?? deepseek.mediaMode,
+        allowedTargets: this.allowedTargets,
+        multiStep,
+        onPrompt: hooks.onPrompt,
+        onTiming: hooks.onTiming,
+        onUsage: hooks.onUsage,
+      });
+      this.models.add(model);
+      return model;
+    }
+    const gemini = this.options.gemini!;
     const model = new GeminiModelAdapter({
-      ...this.options.gemini,
+      ...gemini,
       model: REAL_BENCHMARK_MODEL,
       allowedTargets: this.allowedTargets,
-      mediaMode: latencyBucket === 'model-text' ? 'never' : latencyBucket === 'model-vision' ? 'always' : this.options.gemini.mediaMode,
+      mediaMode: mediaMode ?? gemini.mediaMode,
       multiStep,
       onPrompt: hooks.onPrompt,
       onTiming: hooks.onTiming,
@@ -381,6 +450,7 @@ export class RealBenchmarkDriver implements BenchmarkDriver {
 
 export interface RealBenchmarkOptions {
   mode: RealBenchmarkMode;
+  provider?: ModelProvider;
   iterations?: number;
   instruction?: string;
   model?: string;
@@ -460,8 +530,8 @@ export interface RealBenchmarkRun {
   actions: Record<string, unknown>[];
   actionTimings: Record<string, unknown>[];
   commandTimings: CommandTiming[];
-  providerRequests: GeminiRequestTiming[];
-  usage: GeminiUsage;
+  providerRequests: ProviderRequestTiming[];
+  usage: ProviderUsage;
   prompts: BenchmarkPromptRecord[];
   captures: BenchmarkCaptureRecord[];
   captureCount: number;
@@ -504,6 +574,7 @@ export interface RealBenchmarkResult {
   kind: 'cuebolt-real-benchmark-v1';
   mode: RealBenchmarkMode;
   ok: boolean;
+  provider: ModelProvider;
   model: string;
   instruction: string;
   targetTitle: string;
@@ -555,8 +626,8 @@ class TrialContext {
   readonly startedAt: number;
   intentAt: number;
   lastProviderActionAt: number;
-  readonly usage: GeminiUsage = {};
-  readonly providerRequests = new Map<string, GeminiRequestTiming>();
+  readonly usage: ProviderUsage = {};
+  readonly providerRequests = new Map<string, ProviderRequestTiming>();
   readonly commandTimings = new Map<string, CommandTiming>();
   readonly prompts: BenchmarkPromptRecord[] = [];
   readonly captures: BenchmarkCaptureRecord[] = [];
@@ -636,7 +707,7 @@ class TrialContext {
       },
       onTiming: (timing) => this.recordProviderTiming(timing),
       onUsage: (usage) => {
-        accumulateGeminiUsage(this.usage, usage);
+        accumulateProviderUsage(this.usage, usage);
         this.lastProviderActionAt = this.now();
       },
     };
@@ -712,7 +783,7 @@ class TrialContext {
     }
   }
 
-  recordProviderTiming(timing: GeminiRequestTiming): void {
+  recordProviderTiming(timing: ProviderRequestTiming): void {
     const previous = this.providerRequests.get(timing.requestId);
     const merged = mergeRequestTiming(previous, timing);
     const terminalStatus = previous && ['completed', 'error', 'aborted'].includes(previous.finalStatus)
@@ -858,6 +929,7 @@ class TrialContext {
 
 interface NormalizedBenchmarkOptions extends RealBenchmarkOptions {
   mode: RealBenchmarkMode;
+  provider: ModelProvider;
   iterations: number;
   instruction: string;
   model: string;
@@ -879,8 +951,14 @@ interface NormalizedBenchmarkOptions extends RealBenchmarkOptions {
 }
 
 function normalizeOptions(options: RealBenchmarkOptions): NormalizedBenchmarkOptions {
-  const model = (options.model ?? REAL_BENCHMARK_MODEL).replace(/^models\//i, '');
-  if (model !== REAL_BENCHMARK_MODEL) throw new Error(`Real benchmark requires exactly ${REAL_BENCHMARK_MODEL}`);
+  const provider: ModelProvider = options.provider ?? 'gemini';
+  if (provider !== 'gemini' && provider !== 'deepseek') throw new Error(`Unsupported benchmark provider: ${String(provider)}`);
+  const rawModel = options.model ?? (provider === 'gemini' ? REAL_BENCHMARK_MODEL : '');
+  const model = provider === 'gemini' ? rawModel.replace(/^models\//i, '') : rawModel.trim();
+  if (provider === 'gemini' && model !== REAL_BENCHMARK_MODEL) throw new Error(`Real benchmark requires exactly ${REAL_BENCHMARK_MODEL}`);
+  if (provider === 'deepseek' && (!model || model.length > 128 || /[\r\n\0]/.test(model))) {
+    throw new Error('DeepSeek real benchmark requires an explicit DEEPSEEK_MODEL; no model alias is chosen by the benchmark');
+  }
   if (!['sequential', 'concurrent'].includes(options.mode)) throw new Error('--mode must be sequential or concurrent');
   const integer = (value: number | undefined, fallback: number, min: number, max: number, name: string) => {
     const result = value ?? fallback;
@@ -913,6 +991,7 @@ function normalizeOptions(options: RealBenchmarkOptions): NormalizedBenchmarkOpt
   return {
     ...options,
     mode: options.mode,
+    provider,
     iterations: integer(options.iterations, 1, 1, 30, 'iterations'),
     instruction: options.instruction ?? (multiStep ? CALCULATOR_INSTRUCTION : CALCULATOR_SINGLE_STEP_INSTRUCTION),
     model,
@@ -1323,14 +1402,24 @@ async function runConcurrentTrial(driver: BenchmarkDriver, context: TrialContext
     engine.pushAudio({ text: options.instruction, final: true, utteranceId: intent.utteranceId, at: context.intentAt });
     if (options.captureIntervalMs >= 0) captureTimer = setTimeout(produce, options.captureIntervalMs);
     const timeoutAt = context.now() + options.timeoutMs;
+    let erroredAt: number | null = null;
     while (true) {
       const snapshot = engine.getSnapshot();
       const idle = snapshot.activeInference === null && (snapshot.actionQueueSize ?? 0) === 0 &&
         context.activeExecutions === 0 && context.actionBarrierCount === 0;
       const completed = context.completedStreams > 0;
       const quiet = context.now() - context.lastProviderActionAt >= options.quiesceMs;
-      if (context.errors.length > 0) break;
-      if (idle && completed && ((context.successfulClicks >= options.expectedSteps) || quiet)) break;
+      if (context.errors.length > 0) {
+        // A failed action must not truncate successor accounting. Keep reading
+        // the already-open stream until it ends so every late command is parsed
+        // and recorded as invalidated rather than silently disappearing when
+        // the engine is stopped. Bounded so a wedged adapter cannot hang.
+        erroredAt ??= context.now();
+        if (snapshot.activeInference === null && idle) break;
+        if (context.now() - erroredAt >= Math.min(2000, options.timeoutMs)) break;
+      } else if (idle && completed && ((context.successfulClicks >= options.expectedSteps) || quiet)) {
+        break;
+      }
       if (context.now() >= timeoutAt) throw new Error(`Concurrent benchmark timed out after ${options.timeoutMs} ms`);
       await delay(5);
     }
@@ -1566,6 +1655,7 @@ export async function runRealBenchmark(driver: BenchmarkDriver, rawOptions: Real
     kind: 'cuebolt-real-benchmark-v1',
     mode: options.mode,
     ok: warmupComplete && runs.length === options.iterations && runs.every((run) => run.ok),
+    provider: options.provider,
     model: options.model,
     instruction: options.instruction,
     targetTitle: options.targetTitle,
@@ -1609,9 +1699,9 @@ export async function runRealBenchmark(driver: BenchmarkDriver, rawOptions: Real
       'cohortGatePassed requires a declared homogeneous complete cohort with raw provider/command route/origin evidence and a successful model click; it does not verify application outcome.',
       'latencyGatePassed covers finalIntentToActionMs; subSecondGatePassed requires a declared homogeneous complete cohort plus both requested metrics with complete planned coverage and nearest-rank p95 strictly < 1,000 ms. Unbucketed/mixed-route artifacts cannot pass the combined gate. Null means a genuinely empty plan with no runs, not zero latency; zero planned trials with actual runs is malformed and fails. Technical evidence and task-success gates remain separate.',
       'Declared model-text/model-vision buckets are checked against actual provider and command route/origin metadata. This real CLI does not install LocalCommandRouter; local/unknown origins fail closed rather than entering a model aggregate, and no local performance cohort is fabricated.',
-      'totalTokens sums reported provider usage; usageComplete=false means the total is a lower bound, not an exact session total.',
+      'totalTokens sums reported provider usage; usageComplete=false means the total is a lower bound, not an exact session total. DeepSeek reasoningTokens/reasoningTokensDerived and promptCacheHitTokens/promptCacheMissTokens are recorded per request from provider-reported usage only.',
       'External UI/intent changes invalidate remaining multi-step commands. A trusted capture immediately after an acknowledged click may atomically rebase successors by unique original UIA identity; target metadata, bounds, foreground, allowlist, or completeness mismatches still drop the whole remainder.',
-      'GenerateContent is stateless; no Interactions API server-side conversation store is used. HTTP 503 UNAVAILABLE receives at most one short-backoff retry before any command emission.',
+      'Provider requests are stateless: no server-side conversation store is used. Gemini uses GenerateContent; DeepSeek uses OpenAI-compatible Chat Completions SSE with thinking explicitly disabled or enabled by DEEPSEEK_THINKING.',
     ],
   };
 }

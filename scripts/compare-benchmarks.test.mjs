@@ -323,3 +323,139 @@ test('README comparison markers are replaced once and malformed markers fail clo
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+const deepseekAdapter = {
+  provider: 'deepseek',
+  model: 'deepseek-flash',
+  baseUrlSha256: 'd'.repeat(64),
+  endpointHost: 'api.deepseek.com',
+  endpointLocation: null,
+  authMode: 'apiKey',
+  thinking: 'disabled',
+  reasoningEffort: null,
+  imageDetail: 'low',
+  mediaMode: 'never',
+  latencyBucket: null,
+  maxOutputTokens: null,
+  elementLimit: 50,
+  transport: 'openai-compatible-sse',
+  multiStep: true,
+};
+const deepseekContract = {
+  provider: 'deepseek',
+  allowlistSha256: 'a'.repeat(64),
+  allowlistCount: 34,
+  adapterSha256: 'e'.repeat(64),
+  adapter: deepseekAdapter,
+  native: { protocol: 1, requireApproval: false, fullUiaTree: true },
+};
+
+function deepseekRun(trial, finalIntentToActionMs, overrides = {}) {
+  return {
+    trial,
+    finalIntentToActionMs,
+    successfulClicks: finalIntentToActionMs === null ? 0 : 4,
+    acknowledgedStepsComplete: finalIntentToActionMs !== null,
+    taskComplete: null,
+    outcomeVerification: 'unverified',
+    observedOrigins: ['model'],
+    observedRoutes: ['text'],
+    providerRequests: [{ route: 'text', mediaIncluded: false }],
+    actions: [{ ok: true, type: 'click', origin: 'model', route: 'text' }],
+    usage: { totalTokens: 900, totalTokenCount: 900, provider: 'deepseek', reasoningTokens: 0 },
+    ...overrides,
+  };
+}
+
+function deepseekPayload(mode, runs, overrides = {}) {
+  return {
+    kind: 'cuebolt-real-benchmark-v1',
+    mode,
+    provider: 'deepseek',
+    model: 'deepseek-flash',
+    instruction: 'Click 1, then plus, then 2, then equals',
+    targetTitle: 'Calculator',
+    multiStep: true,
+    mediaIncluded: true,
+    captureMedia: true,
+    fullUiaTree: true,
+    require34: true,
+    expectedSteps: 4,
+    iterations: runs.length,
+    warmupIterations: 0,
+    latencyBucket: null,
+    taskSuccessVerified: false,
+    endpoint: { host: 'api.deepseek.com', region: null },
+    contract: deepseekContract,
+    runs,
+    ...overrides,
+  };
+}
+
+test('comparator accepts a matched DeepSeek pair and labels the active model and thinking mode', async () => {
+  const sequential = deepseekPayload('sequential', [deepseekRun(0, 2200), deepseekRun(1, 2000)]);
+  const concurrent = deepseekPayload('concurrent', [deepseekRun(0, 1200), deepseekRun(1, 1100)]);
+  const { markdown, comparison } = compareBenchmarkPayloads(sequential, concurrent);
+  assert.equal(comparison.provider, 'deepseek');
+  assert.equal(comparison.model, 'deepseek-flash');
+  assert.equal(comparison.thinking, 'disabled');
+  assert.equal(comparison.imageDetail, 'low');
+  assert.equal(comparison.endpointHost, 'api.deepseek.com');
+  assert.equal(comparison.latencySaved.mean.ms, 950);
+  assert.match(markdown, /p95 finalIntentToActionMs/);
+  const directory = await mkdtemp(join(tmpdir(), 'cuebolt-compare-deepseek-'));
+  try {
+    const readme = join(directory, 'README.md');
+    await writeFile(readme, '# Test\n');
+    await updateReadme(readme, markdown, comparison);
+    const text = await readFile(readme, 'utf8');
+    assert.match(text, /Real paired Calculator benchmark — DeepSeek deepseek-flash \(thinking=disabled\)/);
+    assert.match(text, /provider=deepseek, model=deepseek-flash, thinking=disabled, imageDetail=low/);
+    assert.doesNotMatch(text, /Gemini/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('comparator rejects DeepSeek thinking, model, provider, endpoint, and cohort mismatches', () => {
+  const sequential = deepseekPayload('sequential', [deepseekRun(0, 2200)]);
+  const concurrent = deepseekPayload('concurrent', [deepseekRun(0, 1200)]);
+
+  const thinkingChanged = copy(concurrent);
+  thinkingChanged.contract.adapter.thinking = 'enabled';
+  thinkingChanged.contract.adapter.reasoningEffort = 'high';
+  assert.throws(() => compareBenchmarkPayloads(sequential, thinkingChanged), /thinking mismatch/i);
+
+  const endpointChanged = copy(concurrent);
+  endpointChanged.contract.adapter.endpointHost = 'proxy.example.invalid';
+  assert.throws(() => compareBenchmarkPayloads(sequential, endpointChanged), /endpointHost mismatch/i);
+
+  const providerChanged = copy(concurrent);
+  providerChanged.provider = 'gemini';
+  providerChanged.contract.provider = 'gemini';
+  assert.throws(() => compareBenchmarkPayloads(sequential, providerChanged), /provider mismatch/i);
+
+  const modelChanged = copy(concurrent);
+  modelChanged.model = 'deepseek-other';
+  assert.throws(() => compareBenchmarkPayloads(sequential, modelChanged), /configuration mismatch for model/i);
+
+  const implicitThinking = copy(sequential);
+  implicitThinking.contract = copy(deepseekContract);
+  implicitThinking.contract.adapter.thinking = null;
+  const implicitThinkingConcurrent = copy(concurrent);
+  implicitThinkingConcurrent.contract = copy(deepseekContract);
+  implicitThinkingConcurrent.contract.adapter.thinking = null;
+  assert.throws(() => compareBenchmarkPayloads(implicitThinking, implicitThinkingConcurrent), /explicit thinking mode/i);
+
+  const disabledWithEffort = copy(sequential);
+  disabledWithEffort.contract = copy(deepseekContract);
+  disabledWithEffort.contract.adapter.reasoningEffort = 'high';
+  const disabledWithEffortConcurrent = copy(concurrent);
+  disabledWithEffortConcurrent.contract = copy(deepseekContract);
+  disabledWithEffortConcurrent.contract.adapter.reasoningEffort = 'high';
+  assert.throws(() => compareBenchmarkPayloads(disabledWithEffort, disabledWithEffortConcurrent), /must not record a reasoningEffort/i);
+
+  const routeChanged = copy(concurrent);
+  routeChanged.runs[0].observedRoutes = ['vision'];
+  assert.throws(() => compareBenchmarkPayloads(sequential, routeChanged), /observed command routes differ/i);
+});

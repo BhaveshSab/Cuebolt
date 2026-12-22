@@ -3,6 +3,7 @@ import type { CommandDraft, ModelInput, ScreenFrame, UiElement } from '../src/en
 import {
   assessUiAccessibility,
   type UiAccessibilityQuality,
+  compactLabel,
   compactTargetId,
   eligibleElements,
   hasVisualCues,
@@ -70,6 +71,7 @@ The current safe executor accepts only click with an exact id, wait, and screens
 If the utterance is conversational, incomplete, filler, stray or background speech, noise, or does not clearly ask to interact with a listed target, emit {"op":"wait"} with no text and no click. Never guess a target merely because few targets are listed; one or two targets are not evidence of intent.
 A clear indirect command is valid only when it unambiguously identifies one listed target by meaning, such as "Press the first digit." when that reference has exactly one matching listed target. Resolve the reference, then copy that target line's exact id; never use target-line position as an id or guess when the reference is ambiguous.
 If a clear command's target is ambiguous or unavailable, emit no command. Never request credentials, payment, deletion, message sending, or security changes.
+When an attached screenshot is present, a geometry=id|label|x,y;... line lists each target's label and screen-pixel center. Resolve spatial references by geometry: directly above/below means the nearest target with the same x (within ~30 px) and the next smaller/larger y; left/right use the same y and nearest x; bottom-right means the largest x and largest y among listed targets. Then copy that target's exact id from the target lines. When a layout=... line is present, each group is one visual row (smaller y is higher on screen) in left-to-right order; use it to confirm the target's row and column.
 The trusted Windows executor resolves compact ids locally and re-checks the exact allowlist, UI hash, intent, and native target before input.`;
 
 const STRICT_SYSTEM_PROMPT = `You are a low-latency computer-use planner.
@@ -82,6 +84,7 @@ Do not emit coordinates, labels, legacy type/target fields, unsupported operatio
 If the utterance is conversational, incomplete, filler, stray or background speech, noise, or does not clearly ask to interact with a listed target, emit {"op":"wait"} with no text and no click. Never guess an allowlisted button merely because few targets are listed; one or two targets are not evidence of intent.
 A clear indirect command is valid only when it unambiguously identifies one listed target by meaning, such as "Press the first digit." when that reference has exactly one matching listed target. Resolve the reference, then copy that target line's exact id; the reference itself is not an id. Never use target-line position as an id or guess when the reference is ambiguous.
 If a clear command's target is ambiguous or unavailable, emit need_vision rather than guessing. Never request credentials, payment, deletion, message sending, or security changes.
+When an attached screenshot is present, a geometry=id|label|x,y;... line lists each target's label and screen-pixel center. Resolve spatial references by geometry: directly above/below means the nearest target with the same x (within ~30 px) and the next smaller/larger y; left/right use the same y and nearest x; bottom-right means the largest x and largest y among listed targets. Then copy that target's exact id from the target lines. When a layout=... line is present, each group is one visual row (smaller y is higher on screen) in left-to-right order; use it to confirm the target's row and column.
 The trusted host resolves the exact prompted id to one current allowlisted UIA identity and re-checks the UI hash, intent, and native target before input.`;
 
 /** Shared prompt text keeps provider output contracts aligned with local validation. */
@@ -233,6 +236,34 @@ export class CommandPlanner {
       `targets=${totalEligible};omitted=${omitted}`,
       serializeCompactElements(ranked),
     ];
+    // Vision/spatial prompts also carry screen-pixel centers so relative
+    // references (above/below/left/right of X) can be resolved against the
+    // attached screenshot instead of guessed from shuffled label order.
+    if (includeEmptyLabels) {
+      const geometry = ranked
+        .filter((element) => Number.isFinite(element.centerX) && Number.isFinite(element.centerY))
+        .map((element) => `${compactTargetId(element)}|${compactLabel(element.label)}|${Math.round(element.centerX as number)},${Math.round(element.centerY as number)}`);
+      if (geometry.length) lines.push(`geometry=id|label|x,y;${geometry.join(';')}`);
+      // Row-grouped layout gives spatial prompts an unambiguous reading order.
+      const rows = new Map<number, UiElement[]>();
+      for (const element of ranked) {
+        if (!Number.isFinite(element.centerX) || !Number.isFinite(element.centerY)) continue;
+        const key = Math.round((element.centerY as number) / 10) * 10;
+        const bucket = rows.get(key) ?? [];
+        bucket.push(element);
+        rows.set(key, bucket);
+      }
+      if (rows.size > 1) {
+        const layout = [...rows.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([y, elements]) => `${y}: ${elements
+            .sort((a, b) => (a.centerX as number) - (b.centerX as number))
+            .map((element) => `${compactTargetId(element)}|${compactLabel(element.label)}`)
+            .join(', ')}`)
+          .join(' / ');
+        lines.push(`layout=rows_top_to_bottom_left_to_right; ${layout}`);
+      }
+    }
     const targetIds = [...new Set(ranked.map(strictPromptTargetId).filter((id): id is string => id !== null))];
     return {
       text: lines.join('\n'),

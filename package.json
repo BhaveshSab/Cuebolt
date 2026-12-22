@@ -12,7 +12,7 @@
     "benchmark:compare": "node scripts/compare-benchmarks.mjs",
     "benchmark:compare:test": "node --test scripts/compare-benchmarks.test.mjs",
     "agent:host": "tsx agent/index.ts",
-    "agent:test": "tsx --test agent/adapters.test.ts agent/deepseek.test.ts agent/config.test.ts agent/provider-selection.test.ts agent/routing.test.ts agent/http2.test.ts agent/runtime.test.ts agent/executors.test.ts agent/streaming-retry.test.ts agent/telemetry-runtime.test.ts agent/realBenchmark.test.ts",
+    "agent:test": "tsx --test agent/adapters.test.ts agent/deepseek.test.ts agent/config.test.ts agent/provider-selection.test.ts agent/routing.test.ts agent/http2.test.ts agent/runtime.test.ts agent/executors.test.ts agent/streaming-retry.test.ts agent/telemetry-runtime.test.ts agent/realBenchmark.test.ts agent/command-planning.test.ts",
     "agent:test:webrtc": "tsx --test agent/webrtc.test.ts",
     "diagnostics:summary:test": "node --test scripts/summarize-diagnostics.test.mjs",
     "test": "tsx --test src/engine/*.test.ts src/real/*.test.ts",

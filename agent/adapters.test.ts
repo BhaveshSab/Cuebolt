@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES } from '../src/shared/realProtocol';
+import { CONTROL_CHUNK_CHARS, ControlChunkAssembler, decodeFramePacket, encodeFramePacket, FRAME_HEADER_BYTES, MAX_CONTROL_MESSAGE_CHARS, splitControlMessage } from '../src/shared/realProtocol';
 import type { IntentState, ScreenFrame } from '../src/engine/types';
 import { DeepgramStt, deepgramConnectionUrl } from './DeepgramStt';
 import { CommandStreamParser, GeminiModelAdapter, isGemini3Model, isOfficialVertexHostname, parseCommand, readSse, type GeminiAdapterOptions } from './GeminiModelAdapter';
@@ -1166,4 +1166,38 @@ test('browser audio diagnostics count previously silent send failures by reason'
   assert.equal(capture.audioDroppedByReason['channel-unavailable'], 1);
   assert.equal(capture.audioDroppedByReason['channel-backpressure'], 1);
   assert.equal(capture.audioDroppedByReason['channel-send-error'], 1);
+});
+
+test('large host control messages are split into bounded ordered chunks and reassembled', () => {
+  const payload = JSON.stringify({ type: 'metrics', metrics: { actionTimings: Array.from({ length: 256 }, (_, i) => ({ i, detail: 'é'.repeat(1500) })) } });
+  assert.ok(payload.length > 250_000, 'fixture must exceed one SCTP-safe chunk');
+  const chunks = splitControlMessage(payload, 7);
+  assert.equal(chunks.length, Math.ceil(payload.length / CONTROL_CHUNK_CHARS));
+  for (const chunk of chunks) {
+    assert.equal(chunk.type, 'control-chunk');
+    assert.equal(chunk.id, 7);
+    assert.equal(chunk.total, chunks.length);
+    assert.ok(chunk.data.length <= CONTROL_CHUNK_CHARS);
+    assert.ok(Buffer.byteLength(JSON.stringify(chunk)) < 200 * 1024, 'serialized chunk stays well below 256 KiB');
+  }
+  const assembler = new ControlChunkAssembler();
+  let complete: string | null = null;
+  for (const chunk of chunks) complete = assembler.push(chunk);
+  assert.equal(complete, payload);
+  assert.equal(assembler.push(chunks[0]!), chunks.length === 1 ? payload : null);
+});
+
+test('control chunk reassembly rejects incomplete, out-of-order, and oversized sequences', () => {
+  const assembler = new ControlChunkAssembler();
+  const text = 'x'.repeat(CONTROL_CHUNK_CHARS * 2 + 5);
+  const chunks = splitControlMessage(text, 1);
+  assert.equal(assembler.push(chunks[0]!), null);
+  assert.throws(() => assembler.push(chunks[2]!), /incomplete or out of order/);
+  // A fresh index 0 starts a new message after the dropped sequence.
+  assert.equal(assembler.push(chunks[0]!), null);
+  assert.equal(assembler.push(chunks[1]!), null);
+  assert.equal(assembler.push(chunks[2]!), text);
+  assert.throws(() => splitControlMessage('x'.repeat(MAX_CONTROL_MESSAGE_CHARS + 1), 1), /8M-character/);
+  assert.throws(() => splitControlMessage('abc', 0), /positive integer/);
+  assert.throws(() => splitControlMessage('abc', 1, CONTROL_CHUNK_CHARS + 1), /out of range/);
 });

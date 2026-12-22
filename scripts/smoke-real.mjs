@@ -86,7 +86,7 @@ try {
   const engineMetrics = (await page.locator('.real-engine-metrics').textContent())?.replace(/\s+/g, ' ').trim();
 
   const downloadEvent = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export diagnostics' }).click();
+  await page.getByRole('button', { name: 'Export JSON', exact: true }).click();
   const download = await downloadEvent;
   const downloadPath = await download.path();
   assert.ok(downloadPath, 'Diagnostics download did not produce a local file');

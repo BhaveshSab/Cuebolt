@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { applySpokenCorrection } from './SpokenCorrection';
 import { CueboltEngine, commandStaleReason } from '../src/engine/CueboltEngine';
 import type { ActionRoute, Command, EngineEvent, ModelAdapter, ScreenFrame } from '../src/engine/types';
 import type { FramePacket, HostControlMessage } from '../src/shared/realProtocol';
@@ -135,6 +136,9 @@ export class AgentRuntime {
   private nativeSnapshot: NativeSnapshot | null = null;
   private nativeSnapshotBusy = false;
   private nativePostActionSnapshots = 0;
+  /** Periodic polling yields the single helper pipe while an inference stream may produce a click. */
+  private nativePollPausedForInference = false;
+  private nativePollResumeTimer: ReturnType<typeof setTimeout> | null = null;
   private nativeCaptureChain: Promise<void> = Promise.resolve();
   private nativeActionBarriers = new WeakSet<Command>();
   private nativeActionBarrierCount = 0;
@@ -197,6 +201,9 @@ export class AgentRuntime {
     this.nativeSnapshot = null;
     this.nativeSnapshotBusy = false;
     this.nativePostActionSnapshots = 0;
+    this.nativePollPausedForInference = false;
+    if (this.nativePollResumeTimer) clearTimeout(this.nativePollResumeTimer);
+    this.nativePollResumeTimer = null;
     this.nativeCaptureChain = Promise.resolve();
     this.nativeActionBarriers = new WeakSet<Command>();
     this.nativeActionBarrierCount = 0;
@@ -307,7 +314,11 @@ export class AgentRuntime {
       });
       this.stt.onTranscript = (update) => {
         if (generation !== this.lifecycleGeneration) return;
-        this.sendControl({ type: 'transcript', ...update });
+        // A single final can contain an abandoned clause plus a correction
+        // ("Click one. Actually, click two."). Only the corrected clause may act.
+        const effectiveText = update.final ? applySpokenCorrection(update.text).text : update.text;
+        const effective = effectiveText === update.text ? update : { ...update, text: effectiveText };
+        this.sendControl({ type: 'transcript', ...effective });
         // STT callbacks can arrive after the target changes or disconnects.
         // Never feed them into an engine that is no longer safely targeted.
         if (!this.running || (!this.config.dryRun && this.nativeState !== 'ready')) return;
@@ -315,7 +326,7 @@ export class AgentRuntime {
           ? `stt-${generation}-${++this.finalUtteranceSequence}`
           : undefined;
         this.engine?.pushAudio({
-          text: update.text,
+          text: effectiveText,
           final: update.final,
           ...(utteranceId ? { utteranceId } : {}),
           at: Date.now(),
@@ -472,9 +483,10 @@ export class AgentRuntime {
   }
 
   instruction(text: string): void {
-    const cleaned = text.trim().slice(0, 4096);
-    if (!cleaned || !this.engine || !this.running) return;
+    const raw = text.trim().slice(0, 4096);
+    if (!raw || !this.engine || !this.running) return;
     if (!this.config.dryRun && this.nativeState !== 'ready') return;
+    const cleaned = applySpokenCorrection(raw).text;
     const utteranceId = `typed-${this.lifecycleGeneration}-${++this.finalUtteranceSequence}`;
     this.engine.pushAudio({ text: cleaned, final: true, utteranceId, at: Date.now() });
     this.sendControl({ type: 'transcript', text: cleaned, final: true });
@@ -539,6 +551,9 @@ export class AgentRuntime {
     this.running = false;
     this.lifecycleGeneration += 1;
     this.nativeSnapshotBusy = false;
+    this.nativePollPausedForInference = false;
+    if (this.nativePollResumeTimer) clearTimeout(this.nativePollResumeTimer);
+    this.nativePollResumeTimer = null;
     this.clearNativePollTimer();
     for (const pending of this.approvals.values()) {
       clearTimeout(pending.timer);
@@ -569,7 +584,41 @@ export class AgentRuntime {
   private settleNativeAction(command: Command): void {
     if (!this.nativeActionBarriers.delete(command)) return;
     this.nativeActionBarrierCount = Math.max(0, this.nativeActionBarrierCount - 1);
-    if (this.nativeActionBarrierCount === 0) this.scheduleNativePoll(this.lifecycleGeneration, true);
+    if (this.nativeActionBarrierCount === 0) {
+      // Inference-driven pause ends once every acknowledged action has settled.
+      if (this.nativePollPausedForInference) this.resumeNativePolling(this.lifecycleGeneration);
+      else this.scheduleNativePoll(this.lifecycleGeneration, true);
+    }
+  }
+
+  /**
+   * Stop scheduling background periodic snapshots as soon as a final intent
+   * opens an inference stream. The helper pipe stays free for the imminent
+   * click; the click itself still performs a fresh snapshot + semantic-hash
+   * validation inside the native helper, so no fence is weakened.
+   */
+  private pauseNativePollingForInference(): void {
+    if (this.config.dryRun || !this.running) return;
+    if (this.nativePollPausedForInference) return;
+    this.nativePollPausedForInference = true;
+    this.clearNativePollTimer();
+    if (this.nativePollResumeTimer) clearTimeout(this.nativePollResumeTimer);
+    // Bounded fallback: a stream that ends without an executable command must
+    // never leave periodic polling paused indefinitely.
+    this.nativePollResumeTimer = setTimeout(() => {
+      this.nativePollResumeTimer = null;
+      this.resumeNativePolling(this.lifecycleGeneration);
+    }, 4000);
+  }
+
+  private resumeNativePolling(generation = this.lifecycleGeneration): void {
+    if (this.nativePollResumeTimer) {
+      clearTimeout(this.nativePollResumeTimer);
+      this.nativePollResumeTimer = null;
+    }
+    if (!this.nativePollPausedForInference) return;
+    this.nativePollPausedForInference = false;
+    if (this.running && generation === this.lifecycleGeneration) this.scheduleNativePoll(generation, true);
   }
 
   private clearNativePollTimer(): void {
@@ -580,7 +629,7 @@ export class AgentRuntime {
   /** One outstanding timer/read; the next delay starts after the prior read settles. */
   private scheduleNativePoll(generation: number, immediate = false): void {
     if (this.config.dryRun || !this.running || generation !== this.lifecycleGeneration ||
-        this.nativeCaptureBlocked || this.nativePostActionSnapshots > 0) return;
+        this.nativeCaptureBlocked || this.nativePostActionSnapshots > 0 || this.nativePollPausedForInference) return;
     this.clearNativePollTimer();
     const interval = providerRuntimeSettings(this.config).nativePollIntervalMs;
     this.nativePoll = setTimeout(() => {
@@ -613,7 +662,8 @@ export class AgentRuntime {
   private async refreshNativeSnapshot(generation = this.lifecycleGeneration): Promise<void> {
     const executor = this.executor;
     if (!executor || this.nativeSnapshotBusy || this.nativePostActionSnapshots > 0 ||
-        !this.running || generation !== this.lifecycleGeneration || this.nativeCaptureBlocked) return;
+        !this.running || generation !== this.lifecycleGeneration || this.nativeCaptureBlocked ||
+        this.nativePollPausedForInference) return;
     this.nativeSnapshotBusy = true;
     const operation = this.nativeCaptureChain.then(() => this.refreshNativeSnapshotSerialized(generation, executor));
     this.nativeCaptureChain = operation.catch(() => undefined);
@@ -626,7 +676,8 @@ export class AgentRuntime {
 
   private async refreshNativeSnapshotSerialized(generation: number, executor: NonNullable<AgentRuntime['executor']>): Promise<void> {
     if (!this.running || generation !== this.lifecycleGeneration || executor !== this.executor ||
-        this.nativePostActionSnapshots > 0 || this.nativeCaptureBlocked) return;
+        this.nativePostActionSnapshots > 0 || this.nativeCaptureBlocked ||
+        this.nativePollPausedForInference) return;
     const previousState = this.nativeState;
     try {
       const next = await executor.snapshot();
@@ -924,6 +975,12 @@ export class AgentRuntime {
 
   private forwardEvent(event: EngineEvent): void {
     this.sendControl({ type: 'event', event });
+    if (event.type === 'infer') {
+      if (event.message.startsWith('stream opened')) this.pauseNativePollingForInference();
+      else if (event.message.startsWith('model error') ||
+        event.message.startsWith('cancelled') ||
+        event.message.startsWith('post-fence inference suppressed')) this.resumeNativePolling();
+    }
     if (event.type === 'intent' && this.engine) {
       const intent = this.engine.getSnapshot().intent;
       if (intent) this.sendControl({ type: 'transcript', text: intent.text, final: intent.final, revision: intent.revision });
@@ -950,5 +1007,14 @@ export class AgentRuntime {
 }
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) {
+    const message = error.message?.trim() ?? '';
+    const name = error.name && error.name !== 'Error' ? error.name : '';
+    const code = (error as { code?: unknown }).code;
+    const codeText = typeof code === 'string' || typeof code === 'number' ? ` [${code}]` : '';
+    if (message) return `${name ? `${name}: ` : ''}${message}${codeText}`;
+    return `${name || 'Error'}${codeText || ' (no message)'}`;
+  }
+  const text = String(error ?? '').trim();
+  return text || 'Unknown native snapshot error';
 }

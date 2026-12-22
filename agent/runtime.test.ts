@@ -437,3 +437,90 @@ test('host audio accounting separates native gates, STT backpressure, and stoppe
   assert.equal(metrics.audioPacketsDroppedByReason['not-running'], 1);
   await runtime.stop();
 });
+
+test('periodic native polling pauses when an inference stream opens and resumes after action settlement', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  let snapshotCalls = 0;
+  internal.running = true;
+  internal.nativeSnapshot = snapshot(hashA);
+  internal.config.gemini.nativePollIntervalMs = 15;
+  internal.engine = {
+    pushFrame: () => undefined,
+    getSnapshot: () => ({ frame: null, intent: null }),
+    stop: async () => undefined,
+  };
+  internal.executor = {
+    snapshot: () => {
+      snapshotCalls += 1;
+      return Promise.resolve(snapshot(hashA, false, `Poll ${snapshotCalls}`));
+    },
+    close: () => undefined,
+  };
+  const waitFor = async (predicate: () => boolean) => {
+    for (let attempt = 0; attempt < 100 && !predicate(); attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.equal(predicate(), true, 'condition did not arrive before the test timeout');
+  };
+  const event = (message: string) => ({ id: 1, at: Date.now(), type: 'infer', message, tone: 'live' });
+  const command = click(hashA);
+  try {
+    internal.scheduleNativePoll(internal.lifecycleGeneration, true);
+    await waitFor(() => snapshotCalls >= 1);
+    internal.forwardEvent(event('stream opened · UI v1 / intent #1'));
+    assert.equal(internal.nativePollPausedForInference, true);
+    assert.equal(internal.nativePoll, null, 'the pending periodic timer is cancelled as soon as the stream opens');
+    const callsAtPause = snapshotCalls;
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(snapshotCalls, callsAtPause, 'no background snapshot may contend with the imminent click pipe');
+
+    internal.holdNativeAction(command);
+    internal.settleNativeAction(command);
+    assert.equal(internal.nativePollPausedForInference, false);
+    await waitFor(() => snapshotCalls > callsAtPause);
+
+    // A cancelled/errored stream that never settles an action also resumes polling.
+    internal.forwardEvent(event('stream opened · UI v1 / intent #2'));
+    assert.equal(internal.nativePollPausedForInference, true);
+    const callsAtSecondPause = snapshotCalls;
+    internal.forwardEvent(event('cancelled · execution fence requires a new final intent for #2'));
+    await waitFor(() => snapshotCalls > callsAtSecondPause);
+    assert.equal(internal.nativePollPausedForInference, false);
+    await runtime.stop();
+  } finally {
+    internal.settleNativeAction(command);
+    await runtime.stop();
+  }
+});
+
+test('blank native snapshot failures log an error name or code instead of an empty reason', async () => {
+  const runtime = new AgentRuntime(liveConfig());
+  const internal = runtime as any;
+  const messages: HostControlMessage[] = [];
+  runtime.setControlSender((message) => { messages.push(message); });
+  internal.running = true;
+  internal.nativeSnapshot = snapshot(hashA);
+  const generation = internal.lifecycleGeneration;
+  const coded = Object.assign(new Error(''), { code: 'EPIPE' });
+  internal.executor = {
+    snapshot: async () => { throw coded; },
+    close: () => undefined,
+  };
+  await internal.refreshNativeSnapshotSerialized(generation, internal.executor);
+  const first = messages.find((message) => message.type === 'host-error');
+  assert.ok(first && first.type === 'host-error');
+  assert.match(first.message, /^Native snapshot: Error \[EPIPE\]$/);
+
+  messages.length = 0;
+  internal.lastNativeErrorAt = 0;
+  internal.executor = {
+    snapshot: async () => { throw ''; },
+    close: () => undefined,
+  };
+  await internal.refreshNativeSnapshotSerialized(generation, internal.executor);
+  const second = messages.find((message) => message.type === 'host-error');
+  assert.ok(second && second.type === 'host-error');
+  assert.match(second.message, /^Native snapshot: Unknown native snapshot error$/);
+  await runtime.stop();
+});

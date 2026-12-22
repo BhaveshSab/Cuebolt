@@ -380,6 +380,7 @@ export class DeepSeekModelAdapter implements ModelAdapter {
     let receivedDone = false;
     let commandSequence = 0;
     let finalError: unknown;
+    let rawContent = '';
 
     const reportUsage = () => {
       if (usageReported || !Object.keys(attemptUsage).length) return;
@@ -477,6 +478,7 @@ export class DeepSeekModelAdapter implements ModelAdapter {
             timing.ttftMs = measureElapsed(timing.startedAt, tokenAt);
           }
           publish();
+          rawContent = (rawContent + content).slice(-4000);
           yield { type: 'delta', commandId: requestId, delta: content };
           // Dispatch each complete object immediately; EOF is not a prerequisite.
           for (const command of parser.push(content)) yield dispatch(command);
@@ -492,6 +494,9 @@ export class DeepSeekModelAdapter implements ModelAdapter {
       timing.streamDurationMs = measureElapsed(timing.startedAt, attempt.streamCompletedAt);
     } catch (error) {
       finalError = error;
+      if (process.env.DEEPSEEK_DEBUG_RAW === '1') {
+        console.error(`[deepseek raw ${requestId}]`, JSON.stringify(rawContent));
+      }
       attempt.error = errorMessage(error).slice(0, 500);
       timing.error = attempt.error;
       throw error;

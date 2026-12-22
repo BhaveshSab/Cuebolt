@@ -1,5 +1,7 @@
 import {
+  ControlChunkAssembler,
   encodeFramePacket,
+  isControlChunkMessage,
   REAL_CHANNELS,
   type ClientControlMessage,
   type HostControlMessage,
@@ -119,6 +121,7 @@ export class RealAgentClient {
   private frameTimer: ReturnType<typeof setInterval> | null = null;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private syncRequests = new Map<string, number>();
+  private controlChunks = new ControlChunkAssembler();
   private frameId = 0;
   private encodingFrame = false;
   private eventId = 0;
@@ -214,6 +217,7 @@ export class RealAgentClient {
     this.socket = null;
     this.pendingIce = [];
     this.syncRequests.clear();
+    this.controlChunks.reset();
     this.update({
       status: 'idle',
       detail: 'Disconnected. No capture or control channel is active.',
@@ -294,7 +298,19 @@ export class RealAgentClient {
     const control = pc.createDataChannel(REAL_CHANNELS.control, { ordered: true });
     this.controlChannel = control;
     const controlOpen = new Promise<void>((resolve) => { control.onopen = () => resolve(); });
-    control.onmessage = ({ data }) => this.acceptHostMessage(JSON.parse(String(data)) as HostControlMessage);
+    control.onmessage = ({ data }) => {
+      try {
+        const parsed: unknown = JSON.parse(String(data));
+        if (isControlChunkMessage(parsed)) {
+          const complete = this.controlChunks.push(parsed);
+          if (complete !== null) this.acceptHostMessage(JSON.parse(complete) as HostControlMessage);
+        } else {
+          this.acceptHostMessage(parsed as HostControlMessage);
+        }
+      } catch (error) {
+        this.addEvent('error', `Control message: ${errorMessage(error)}`, 'warning');
+      }
+    };
     const frame = pc.createDataChannel(REAL_CHANNELS.frame, { ordered: false, maxRetransmits: 0 });
     this.frameChannel = frame;
     frame.bufferedAmountLowThreshold = 256 * 1024;

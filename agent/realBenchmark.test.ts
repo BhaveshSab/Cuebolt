@@ -766,3 +766,58 @@ test('full-UIA 34 precondition fails before helper launch when allowlist is not 
     require34: true, fullUiaTree: true,
   }), /exactly 34/);
 });
+
+test('DeepSeek real benchmark contract records provider, model, thinking, imageDetail, and endpoint without secrets', () => {
+  const driver = new RealBenchmarkDriver({
+    provider: 'deepseek',
+    deepseek: {
+      apiKey: 'sk-deepseek-secret-value',
+      model: 'deepseek-flash',
+      baseUrl: 'https://api.deepseek.com',
+      thinking: 'disabled',
+      imageDetail: 'low',
+      mediaMode: 'auto',
+      elementLimit: 50,
+    },
+    windowsAgentPath: 'not-launched',
+    allowedTargets: ['One', 'Two', 'Plus', 'Equals'],
+  });
+  const contract = driver.contract(true, null);
+  assert.equal(contract.provider, 'deepseek');
+  assert.equal(contract.adapter.provider, 'deepseek');
+  assert.equal(contract.adapter.model, 'deepseek-flash');
+  assert.equal(contract.adapter.thinking, 'disabled');
+  assert.equal(contract.adapter.reasoningEffort, null);
+  assert.equal(contract.adapter.imageDetail, 'low');
+  assert.equal(contract.adapter.endpointHost, 'api.deepseek.com');
+  assert.equal(contract.adapter.transport, 'openai-compatible-sse');
+  assert.equal(contract.adapter.mediaMode, 'auto');
+  const serialized = JSON.stringify(contract);
+  assert.equal(serialized.includes('sk-deepseek-secret-value'), false, 'API key is never exported');
+  assert.equal(serialized.includes('https://api.deepseek.com'), false, 'raw base URL is hashed, only the host is recorded');
+
+  const text = driver.contract(false, 'model-text');
+  assert.equal(text.adapter.mediaMode, 'never');
+  assert.equal(text.adapter.latencyBucket, 'model-text');
+  const vision = driver.contract(false, 'model-vision');
+  assert.equal(vision.adapter.mediaMode, 'always');
+  assert.equal(vision.adapter.latencyBucket, 'model-vision');
+});
+
+test('DeepSeek benchmark runs require an explicit model and record provider/model in the result', async () => {
+  await assert.rejects(
+    () => runRealBenchmark(new FakeCalculatorDriver(), {
+      mode: 'sequential', provider: 'deepseek', model: '', iterations: 1, maxRounds: 1, expectedSteps: 4,
+      captureIntervalMs: -1, timeoutMs: 3000, quiesceMs: 0,
+    }),
+    /DEEPSEEK_MODEL|explicit/i,
+  );
+  const result = await runRealBenchmark(new FakeCalculatorDriver(), {
+    mode: 'sequential', provider: 'deepseek', model: 'deepseek-flash', iterations: 1, maxRounds: 1, expectedSteps: 4,
+    captureIntervalMs: -1, timeoutMs: 3000, quiesceMs: 0,
+  });
+  assert.equal(result.provider, 'deepseek');
+  assert.equal(result.model, 'deepseek-flash');
+  assert.equal(result.ok, true);
+  assert.equal(result.aggregate.successfulClicks, 4);
+});

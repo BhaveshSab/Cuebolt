@@ -8,6 +8,99 @@ export const FRAME_MAGIC = [0x43, 0x42, 0x46, 0x31] as const; // CBF1
 export const FRAME_HEADER_BYTES = 28;
 export const MAX_FRAME_PACKET_BYTES = 8 * 1024 * 1024;
 export const MAX_AUDIO_PACKET_BYTES = 64 * 1024;
+/**
+ * JSON control messages (metrics snapshots) grow with retained action/provider
+ * history and can exceed Chromium's SCTP max message size. Host messages above
+ * this many UTF-16 code units are split into ordered control-chunk messages.
+ * 48K code units is at most 144 KiB even for 3-byte UTF-8 characters, safely
+ * below the 256 KiB SCTP limit.
+ */
+export const CONTROL_CHUNK_CHARS = 48 * 1024;
+export const MAX_CONTROL_MESSAGE_CHARS = 8 * 1024 * 1024;
+export const MAX_CONTROL_CHUNKS = 512;
+
+export interface ControlChunkMessage {
+  type: 'control-chunk';
+  id: number;
+  index: number;
+  total: number;
+  data: string;
+}
+
+export function isControlChunkMessage(value: unknown): value is ControlChunkMessage {
+  if (!value || typeof value !== 'object') return false;
+  const chunk = value as Record<string, unknown>;
+  return chunk.type === 'control-chunk';
+}
+
+/** Split one serialized host control message into ordered, bounded chunks. */
+export function splitControlMessage(text: string, id: number, chunkChars = CONTROL_CHUNK_CHARS): ControlChunkMessage[] {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Control chunk id must be a positive integer');
+  if (!Number.isInteger(chunkChars) || chunkChars < 1 || chunkChars > CONTROL_CHUNK_CHARS) {
+    throw new Error('Control chunk size is out of range');
+  }
+  if (text.length > MAX_CONTROL_MESSAGE_CHARS) throw new Error('Control message exceeds the 8M-character safety limit');
+  const total = Math.max(1, Math.ceil(text.length / chunkChars));
+  if (total > MAX_CONTROL_CHUNKS) throw new Error('Control message requires too many chunks');
+  const chunks: ControlChunkMessage[] = [];
+  for (let index = 0; index < total; index += 1) {
+    chunks.push({ type: 'control-chunk', id, index, total, data: text.slice(index * chunkChars, (index + 1) * chunkChars) });
+  }
+  return chunks;
+}
+
+/**
+ * Reassemble ordered host control chunks. Incomplete or malformed sequences are
+ * dropped rather than merged into another message; ordered delivery means the
+ * next index 0 starts a fresh message.
+ */
+export class ControlChunkAssembler {
+  private current: { id: number; total: number; next: number; parts: string[]; chars: number } | null = null;
+
+  reset(): void {
+    this.current = null;
+  }
+
+  push(chunk: ControlChunkMessage): string | null {
+    if (!chunk || chunk.type !== 'control-chunk') throw new Error('Not a control chunk');
+    const { id, index, total, data } = chunk;
+    if (!Number.isSafeInteger(id) || id <= 0 || !Number.isSafeInteger(index) || index < 0 ||
+        !Number.isSafeInteger(total) || total <= 0 || total > MAX_CONTROL_CHUNKS || index >= total) {
+      this.current = null;
+      throw new Error('Malformed control chunk header');
+    }
+    if (typeof data !== 'string' || data.length > CONTROL_CHUNK_CHARS) {
+      this.current = null;
+      throw new Error('Malformed control chunk payload');
+    }
+    if (index === 0) {
+      this.current = { id, total, next: 1, parts: [data], chars: data.length };
+      if (total === 1) {
+        this.current = null;
+        return data;
+      }
+      return null;
+    }
+    const current = this.current;
+    if (!current || current.id !== id || current.total !== total || current.next !== index) {
+      this.current = null;
+      throw new Error('Control chunk sequence is incomplete or out of order');
+    }
+    if (current.chars + data.length > MAX_CONTROL_MESSAGE_CHARS) {
+      this.current = null;
+      throw new Error('Reassembled control message exceeds the 8M-character safety limit');
+    }
+    current.parts.push(data);
+    current.chars += data.length;
+    current.next += 1;
+    if (current.next === current.total) {
+      const text = current.parts.join('');
+      this.current = null;
+      return text;
+    }
+    return null;
+  }
+}
 
 export interface FramePacket {
   frameId: number;

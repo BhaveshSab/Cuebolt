@@ -2,15 +2,7 @@
 
 A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini or DeepSeek, Deepgram, and a Windows UI Automation helper.
 
-> **Current boundary:** the virtual/router orchestration, deterministic adapters, HTTP/2 transport tests, and browser↔Node dry-run transport are executable and tested. The current Windows helper source compiles with the cached .NET 8 SDK (**0 warnings/errors**), but has not run on a physical Windows desktop. Live provider acceptance, physical devices, native input, task quality, and a real paired sequential/concurrent run remain unvalidated. The saved real-evidence summary has p95 **1,723 ms**, so the real p95 < 1,000 ms gate is **failing**, not merely unmeasured. Simulated benchmarks and fake-native fixtures are not real-world evidence.
->
-> **Current working-tree DeepSeek adapter checkpoint:** the interactive host now supports explicitly selected DeepSeek Chat Completions alongside Gemini. Model and thinking/effort are user-configured with no DeepSeek defaults. The current Linux/mock checkpoint passes **50/50 engine/real**, **126/126 agent** (including 11 DeepSeek adapter and 6 provider-selection/guard tests), **8/8 comparator**, **4/4 diagnostics**, **1/1 WebRTC**, TypeScript/Vite **43 modules**, and native Release **0 warnings/errors**. No DeepSeek API request, physical Windows run, live latency, or task-quality acceptance was performed; the saved real p95 remains **1,723 ms** and the `<1,000 ms` gate still fails.
->
-> **2026-12-21 performance/diagnostics validation checkpoint — validated code revision `8172045743bc1a50e1856fa10542a2a9c87f983d`:** TypeScript and the production build passed (43 modules), with **50/50 engine/real**, **97/97 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests; native Release compilation passed with **0 warnings/errors**. The code revision is published on `origin/main`; these are Linux correctness/mock results only, not Windows acceptance. Metadata batching, completion-chained polling, and the new IPC phases have no physical UIA or paired timing measurement, so no speedup or residual attribution is claimed. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. A later documentation-only commit may advance HEAD without changing this code evidence, so record the actual `git rev-parse HEAD` and `git status --short` before citing any checkout.
->
-> **Published benchmark-hardening code revision `436828ce65afef9bc634fe2e96d2ac24a2dd9bfe` (Linux/mock validation):** the follow-up changes passed **50/50 engine/real**, **106/106 agent**, **8/8 comparator**, **2/2 diagnostics-summarizer**, **1/1 Node WebRTC**, TypeScript, the 43-module production build, and native Release compilation with **0 warnings/errors** before the code push. This revision is on `origin/main`; these are not Windows/provider acceptance results. Record the actual HEAD/status and rerun on Windows, especially if later documentation-only commits advance HEAD.
->
-> The follow-up makes acknowledged-click successor revalidation explicit: compact IDs are re-resolved by original UIA identity after a trusted fresh capture, while external frame/intent input queued before or arriving during capture, foreground/metadata/allowlist mismatch, invalid command, or missing acknowledgement fails the old stream closed. Periodic and post-action helper captures are serialized, and execution settlement runs on every dequeued-command exit. Injected tests prove these state transitions, not physical Windows behavior or a performance improvement.
+> **Current status — live-verified on Windows with DeepSeek (2026-12-22):** all live Step 7 tests and the Step 8/8A/8B benchmarks ran against `AGENT_MODEL_PROVIDER=deepseek`, model `deepseek-flash`, `DEEPSEEK_THINKING=disabled` (`reasoningTokens=0`), `DEEPSEEK_IMAGE_DETAIL=low`, endpoint `api.deepseek.com`, Deepgram `nova-3`, and the C# Windows UI Automation helper. Step 7 functional, safety and transport tests pass except the honest gate failures below. **8A/8B/Step 8 results:** 8A `timeToFirstCommand` p95 974 ms (sequential) / 929 ms (concurrent) passes, while `finalIntentToAction` p95 1349 ms / 1125 ms **fails** the `<1,000 ms` gate; concurrent saves 193.6 ms mean (19.0%). 8B text TFC p95 834 ms passes, FITA p95 1112 ms fails; 8B vision TFC p95 1129 ms and FITA p95 1413 ms fail. Step 8 live trials: 30/30 manual task success, 0 wrong clicks. Local fast-path p50 133 ms / p95 148 ms **fails** the `<80 ms` gate because a fresh UIA snapshot (~136 ms) is required per click. Typing, hotkeys, scrolling, coordinate input and automatic task verification remain unimplemented.
 >
 > See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
@@ -19,14 +11,14 @@ A concurrent computer-use agent prototype with four independent async loops—**
 | Path | State | Evidence |
 | --- | --- | --- |
 | Four-loop engine, local routing, perception, and diagnostic export | Working in virtual/mocked tests | **50/50** tests, including acknowledged-click rebasing, external capture-race invalidation, atomic successor drops, timing merges, and recursive credential/binary omission |
-| Sequential vs concurrent harness | Real driver implemented; injected fixtures only | Deterministic sequential/concurrent, single-step/warm-up/coverage/cohort, capture-serialization, metadata/foreground/allowlist/atomic-remainder, and evidence-gate tests pass; **no real paired or single-step Windows/provider artifact exists**. The older simulated result remains in `benchmarks/latest.json` |
-| Protocol/provider/executor adapters | Gemini + selectable DeepSeek implemented; deterministic tests pass | **126/126** agent tests in the current working tree, including 11 mocked DeepSeek tests and 6 provider-selection/server/benchmark-guard tests, explicit native acknowledgement, media hashes, late timing snapshots, failed-run gates, HTTP/2 races, IPC phases, runtime polling/session races, and benchmark cohort/coverage regressions. The published `436828c…` checkpoint remains **106/106**; no live DeepSeek acceptance is implied |
+| Sequential vs concurrent harness | **Live DeepSeek 8A/8B measured** | 8A 30+30 trials (`deepseek-flash`, 34 targets, `--full-uia`): concurrent saves 193.6 ms mean; `timeToFirstCommand` p95 974/929 ms passes, `finalIntentToAction` p95 1349/1125 ms fails. 8B text FITA p95 1112 ms (fail), vision TFC 1129 ms / FITA 1413 ms (fail). See README comparison block |
+| Protocol/provider/executor adapters | Gemini + selectable DeepSeek; **DeepSeek live-verified** | Agent suite passes (117 pass, 0 fail, 16 skipped) including DeepSeek 8A/8B CLI, comparator parity, diagnostics summary, spoken-correction and vision geometry tests; live Step 7 tests and 8A/8B/Step 8 runs recorded on Windows |
 | Node↔Node WebRTC | Current sandbox checkpoint; not physical-network acceptance | Default STUN passed **1/1** offer/answer plus JPEG, PCM, and control channels; the earlier `AGENT_TEST_STUN=off` timeout is not claimed fixed |
 | Chromium→Vite proxy→Node host | Working in dry-run at the earlier smoke checkpoint | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
 | Chromium screen/microphone capture | Transport tested with Chromium fake devices | JPEG and 16 kHz PCM observed; drop counters exercised; no browser errors |
-| Windows UI Automation / `SendInput` helper | Current source builds; **unrun on physical Windows** | Cached .NET 8 Release build passed with **0 warnings/errors**; no physical-input claim |
-| Live Gemini or DeepSeek + Deepgram + physical hardware + native click | **Not validated to acceptance standard** | Mocked/injected checks and native compilation only; manual Windows/provider gates remain. DeepSeek has mocked contract coverage only |
-| Real p50/p95/p99 and wrong-click rate | **Saved latency evidence fails; quality unlabeled** | Four earlier acknowledged clicks: p50 928 ms, p95/p99 1,723 ms; new representative runs and manual outcome labels required |
+| Windows UI Automation / `SendInput` helper | **Live on Windows** | Native phases populated on every click; delivery p50 1 ms; fresh snapshot p50 135.8 ms; 7A race and 7B 125% DPI checks recorded |
+| Live DeepSeek + Deepgram + physical hardware + native click | **Verified on Windows** | Steps 1–7 live tests, 8A/8B benchmarks and 30 Step 8 trials completed with DeepSeek + Deepgram + native helper |
+| Real p50/p95/p99 and wrong-click rate | **Measured; latency gate fails** | 8A/8B p50/p95 recorded above; `finalIntentToAction` p95 >1,000 ms; 30/30 manual success and 0 wrong clicks in Step 8 outcomes |
 
 ## Run the virtual lab
 
@@ -127,7 +119,7 @@ Set `AGENT_MODEL_PROVIDER=deepseek` and fill `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL
 
 DeepSeek uses `POST /chat/completions` with bearer auth and SSE. Final `delta.content` is parsed incrementally; `delta.reasoning_content` is separate telemetry and is never executable or yielded as final content. Single-step requests use JSON-object mode, while opt-in multi-step uses strict flat NDJSON. Inline JPEG/WebP vision and one bounded `need_vision` escalation share the existing prompt/target safety logic. HTTP/rate-limit errors are visible and are not retried. The exact selected model's option/vision support, output quality, token usage, and latency still require a live test.
 
-The panel and diagnostics identify the host-selected provider/model, and new action rows carry an explicit provider. The summarizer keeps `deepseekText`/`deepseekVision` separate from Gemini routes and refuses mixed or unknown provider cohorts; provider-less historical artifacts remain legacy Gemini. The standalone real paired benchmark remains **Gemini-locked** and refuses a DeepSeek-selected environment rather than relabeling evidence. Mocked DeepSeek adapter success is not live-provider, Windows, latency, or task-quality acceptance.
+The panel and diagnostics identify the host-selected provider/model, and new action rows carry an explicit provider. The summarizer keeps `deepseekText`/`deepseekVision` separate from Gemini routes and refuses mixed or unknown provider cohorts; provider-less historical artifacts remain legacy Gemini. `benchmark:real` supports both DeepSeek and Gemini; `benchmark:compare` enforces same-provider/model/thinking/endpoint/cohort parity, and `diagnostics:summary` evaluates `deepseekText`, `deepseekVision` and `fastPath` gates without requiring Gemini samples.
 
 For every app, live prompt targets are bounded, ranked `compactId|kind|label` lines intersected with `AGENT_ALLOWED_TARGETS` by their original UIA identity and filtered for enabled state, positive bounds, and generic interactive metadata. Live compact frames omit raw coordinates, center points, bounds, and native IDs from the prompt; legacy/adapter-only scenes without compact IDs can still use their exact legacy IDs. Compact IDs are local to a hashed native snapshot; the trusted host maps them back to the exact original UIA identity, and the native helper independently rechecks the allowlist, hash, foreground, bounds, hit test, and intent fence. Real structural/noninteractive metadata fails closed; the legacy generic-`card` fallback is limited to scenes without real UIA metadata and an exact allowlist. Adapter-only scenes without a live allowlist retain the narrow `button`/`toggle` capability filter. UI Automation—not pixel OCR—resolves the final click target. After a successful click, the engine suppresses another click to that target within the same intent revision and increments `commandsDuplicate`. A fresh semantic frame can dispatch a different local next step; a failed/dropped local attempt wakes one provider fallback instead of looping forever. Distinct accepted final utterance IDs allow an intentional same-text repeat, while repeated IDs/provider segment retries remain suppressed.
 
@@ -178,16 +170,17 @@ The summarizer always excludes dry-run/unknown-mode files, deduplicates repeated
 
 `nativeRoundTripResidualMs` remains the broad host-round-trip-minus-helper-total residual, not a replacement for the granular phases. Invalid exported latency values are excluded and counted in `invalidTimingCount`; null, strings, and booleans are not numeric evidence. Current-helper `ackSentAt` equals the pre-`WriteAsync` `responseSentAt`; legacy `acknowledgedAt` may mean post-`SendInput`. Neither proves flush or host receipt—`nativeHostReceivedAt`, `nativeCallReturnAt`, and `executorAckAt` are distinct later host boundaries. Protocol version 1 remains compatible: older helpers omit the optional fields and their new phases stay unknown. No fresh phased Windows measurement exists yet, so these fields do not establish the cause of the historical latency, prove a speedup, or justify removing safety fences.
 
-The existing ignored `.cache/latency-check-summary.json` is earlier live-mode evidence, not a new run of this refactor: four acknowledged clicks `[799, 928, 1370, 1723]` produce p50 **928 ms**, p95/p99 **1,723 ms**, mean **1,205 ms**, and `targetUnder1000Ms: false`; per-file frame transport p95 is **22.5 ms**. Application outcomes and wrong-click labels are unverified, so this is both a failing latency gate and an insufficient quality sample.
+The historical four-click latency summary has been retired and is no longer cited as evidence. Current DeepSeek measurements are the Step 8A/8B artifacts and the README comparison block above.
 
-## Single-step sub-second protocol (Windows only; currently unrun)
+## Single-step sub-second protocol (Windows, DeepSeek)
 
-The real CLI now supports an explicit sequential single-step scenario. It defaults to `Click 1`, one expected step, and one model round; multiple executable commands are rejected before any native input. Set `GEMINI_MULTI_STEP=false` and use a dedicated harmless Calculator desktop. These commands send **real provider requests and real native input** when all safety gates pass:
+The real CLI supports an explicit sequential single-step scenario for both DeepSeek and Gemini. It defaults to `Click 1`, one expected step, and one model round; multiple executable commands are rejected before any native input. Set `AGENT_MULTI_STEP=false` and use a dedicated harmless Calculator desktop. These commands send **real provider requests and real native input** when all safety gates pass:
 
 ```powershell
-$env:GEMINI_MULTI_STEP = "false"
-npm run benchmark:real -- --mode=sequential --single-step --warmups=3 --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-single-step-text.json
-npm run benchmark:real -- --mode=sequential --single-step --vision --warmups=3 --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-single-step-vision.json
+$env:AGENT_MODEL_PROVIDER = "deepseek"
+$env:AGENT_MULTI_STEP = "false"
+npm run benchmark:real -- --mode=sequential --single-step --warmups=3 --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\step8\8b-deepseek-text.json
+npm run benchmark:real -- --mode=sequential --single-step --vision --warmups=3 --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\step8\8b-deepseek-vision.json
 ```
 
 Run the text and vision commands separately, with the same model, endpoint/region, allowlist, and target conditions when comparing them. Text single-step forces `mediaMode=never` and does not capture/send a JPEG; vision forces `mediaMode=always` and records media evidence. Actual provider request and command origin/route metadata are checked, so a mixed run cannot be relabeled as a clean cohort. The real CLI does **not** install `LocalCommandRouter`: local-origin latency is unmeasured, and local/unknown commands fail closed rather than entering a model aggregate.
@@ -203,14 +196,14 @@ For each metric, inspect `aggregate.timeToFirstCommand` and `aggregate.finalInte
 
 The paired comparator below intentionally remains multi-step-only; do not use it to mix single-step text, vision, or local cohorts. No physical Windows/live-provider result from this new protocol exists yet.
 
-## Real paired Calculator benchmark (Windows only; currently unrun)
+## Real paired Calculator benchmark (Windows, DeepSeek)
 
-The opt-in CLI uses the real Gemini adapter and Windows native driver—never the scripted model, virtual executor, coordinate clicks, or a fake-helper fallback. It is intentionally Gemini-locked and refuses `AGENT_MODEL_PROVIDER=deepseek`; interactive DeepSeek testing must not be relabeled as paired benchmark evidence. Use a dedicated harmless Calculator desktop. Automation sends real input when the gates pass.
+The opt-in CLI uses the selected real adapter (DeepSeek or Gemini) and the Windows native driver—never the scripted model, virtual executor, coordinate clicks, or a fake-helper fallback. DeepSeek 8A runs require `AGENT_MODEL_PROVIDER=deepseek` and `AGENT_MULTI_STEP=true`; the comparator enforces strict same-provider/model/thinking/endpoint/cohort parity. Use a dedicated harmless Calculator desktop. Automation sends real input when the gates pass.
 
 Prerequisites:
 
 - Build the current helper on Windows with the .NET 8 SDK and record `git rev-parse HEAD` plus `git status --short`. The performance/diagnostics code was validated at `8172045743bc1a50e1856fa10542a2a9c87f983d`; a later documentation-only HEAD does not replace the required Windows rerun.
-- Set `AGENT_DRY_RUN=false` explicitly, a pairing code of at least 16 characters, live provider credentials, `GEMINI_MODEL=gemini-3.5-flash-lite`, `WINDOWS_AGENT_PATH`, and the exact original UIA identities in `AGENT_ALLOWED_TARGETS`.
+- Set `AGENT_DRY_RUN=false` explicitly, a pairing code of at least 16 characters, live provider credentials (`DEEPSEEK_API_KEY` + `DEEPSEEK_MODEL=deepseek-flash`, `DEEPSEEK_THINKING=disabled`, or Gemini credentials), `WINDOWS_AGENT_PATH`, and the exact original UIA identities in `AGENT_ALLOWED_TARGETS`.
 - `--full-uia` requires exactly **34 unique allowlisted eligible targets**, a complete non-truncated snapshot, foreground title `Calculator`, and 34 prompted/eligible targets. The fake 34-element fixture does not satisfy this gate.
 - Automated input requires both `AGENT_REQUIRE_APPROVAL=false` and `--allow-unattended-input`. Keep approval enabled unless you explicitly accept the risk on a dedicated test desktop.
 
@@ -218,9 +211,11 @@ Run these four commands from the repository root after configuring the environme
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native\WindowsAgent\build.ps1
-npm run benchmark:real -- --mode=sequential --multi-step --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-sequential.json
-npm run benchmark:real -- --mode=concurrent --multi-step --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\real-concurrent.json
-npm run benchmark:compare -- .\benchmarks\real-sequential.json .\benchmarks\real-concurrent.json --readme=README.md --out=.\benchmarks\real-comparison.json
+$env:AGENT_MODEL_PROVIDER = "deepseek"
+$env:AGENT_MULTI_STEP = "true"
+npm run benchmark:real -- --mode=sequential --multi-step --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\step8\8a-deepseek-sequential.json
+npm run benchmark:real -- --mode=concurrent --multi-step --iterations=30 --full-uia --allow-unattended-input --out=.\benchmarks\step8\8a-deepseek-concurrent.json
+npm run benchmark:compare -- .\benchmarks\step8\8a-deepseek-sequential.json .\benchmarks\step8\8a-deepseek-concurrent.json --readme=README.md --out=.\benchmarks\step8\8a-comparison.json
 ```
 
 Sequential mode buffers the complete NDJSON response before execution; concurrent mode dispatches complete objects before EOF. After an explicitly acknowledged click, both re-resolve every successor by original UIA identity against a trusted fresh capture. External pre-handoff/post-action frame or intent changes—including input still queued when capture starts—foreground/target-metadata/allowlist mismatches, and missing acknowledgement reject the entire unexecuted remainder. Periodic and post-action captures are serialized; a stale poll cannot overwrite the revalidation epoch. Add `--vision` to **both** benchmark commands only for a matched vision pair. Report `finalIntentToActionMs` and total acknowledged time separately: successor capture/revalidation cost must not be hidden or removed to improve a score.
@@ -232,9 +227,31 @@ The comparator rejects mismatched model/prompt/target/NDJSON/media/capture/full-
 The comparator replaces only the block between these markers. Keep exactly one ordered pair; duplicate or misordered markers fail closed. If both are absent, it appends a new block.
 
 <!-- REAL-BENCHMARK-COMPARISON:START -->
-### Real paired Calculator benchmark
+### Real paired Calculator benchmark — DeepSeek deepseek-flash (thinking=disabled)
 
-**No real paired Windows/provider result is recorded in this repository for the follow-up.** Do not replace this notice with simulated or fake-fixture data. Run the Windows CLI above against the exact checkout, record its HEAD/status, and retain raw JSON/JSONL plus independent task-outcome labels.
+Generated 2026-12-22T15:12:38.114Z from the raw sequential/concurrent JSON runs.
+
+| Metric | Sequential | Concurrent | Saved / delta |
+| --- | ---: | ---: | ---: |
+| p50 timeToFirstCommandMs | 604 ms | 584 ms | 20 ms / 3.311258% |
+| p95 timeToFirstCommandMs | 974 ms | 929 ms | 45 ms / 4.620123% |
+| <1 s timeToFirstCommandMs pass rate | 100% | 96.666667% | -3.333333 percentage points |
+| Mean finalIntentToActionMs | 1019.4 ms | 825.766667 ms | 193.633333 ms / 18.994834% |
+| p50 finalIntentToActionMs | 957 ms | 801 ms | 156 ms / 16.30094% |
+| p95 finalIntentToActionMs | 1349 ms | 1125 ms | 224 ms / 16.604893% |
+| p95 <1,000 ms gate (complete coverage) | FAIL (30/30 planned samples; p95 1349 ms) | FAIL (30/30 planned samples; p95 1125 ms) | task success separate |
+| <1 s finalIntentToActionMs pass rate | 63.333333% | 86.666667% | 23.333333 percentage points |
+| Planned acknowledgement gate | 30/30 | 30/30 | acknowledgements only; unrun trials remain in the denominator |
+| Task outcome | 0 verified / 30 unverified | 0 verified / 30 unverified | not inferred from clicks |
+| Total reported tokens | 25320 | 25320 | 0 tokens |
+
+Paired mean latency saved: **193.633333 ms / 18.994834%** across 30 paired trial(s).
+
+> **Evidence note:** sequential has no declared homogeneous complete cohort; its arithmetic metric summaries remain visible but subSecondGatePassed cannot pass or mix routes/origins.
+> **Evidence note:** concurrent has no declared homogeneous complete cohort; its arithmetic metric summaries remain visible but subSecondGatePassed cannot pass or mix routes/origins.
+> **Evidence note:** Calculator task outcomes are unverified unless independently labeled; planned native acknowledgements are not task success or wrong-click evidence.
+
+Latency is final intent to first native acknowledgement, not verified Calculator task success. Both modes used provider=deepseek, model=deepseek-flash, thinking=disabled, imageDetail=low with the same prompt policy, target, media setting, and allowlist.
 <!-- REAL-BENCHMARK-COMPARISON:END -->
 
 ## Simulated benchmark result (not real acceptance)

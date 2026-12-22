@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RTCPeerConnection, type RTCDataChannel } from '@webrtc-node/webrtc';
 import WebSocket from 'ws';
-import { decodeFramePacket, REAL_CHANNELS, type ClientControlMessage, type HostControlMessage, type SignalMessage } from '../src/shared/realProtocol';
+import { CONTROL_CHUNK_CHARS, decodeFramePacket, REAL_CHANNELS, splitControlMessage, type ClientControlMessage, type HostControlMessage, type SignalMessage } from '../src/shared/realProtocol';
 import type { AgentConfig } from './config';
 import type { AgentRuntime } from './AgentRuntime';
 
@@ -14,6 +14,8 @@ export class PeerSession {
   private closed = false;
   private closePromise: Promise<void> | null = null;
   private lastPacketError = 0;
+  private controlChunkId = 0;
+  private lastControlError = 0;
 
   constructor(
     private readonly socket: WebSocket,
@@ -132,7 +134,26 @@ export class PeerSession {
   }
 
   private send(message: HostControlMessage): void {
-    if (this.control?.readyState === 'open') this.control.send(JSON.stringify(message));
+    const channel = this.control;
+    if (channel?.readyState !== 'open') return;
+    try {
+      const text = JSON.stringify(message);
+      if (text.length <= CONTROL_CHUNK_CHARS) {
+        channel.send(text);
+        return;
+      }
+      // Large metrics snapshots are split into ordered chunks so a long live
+      // session never exceeds the SCTP max message size and stops the runtime.
+      for (const chunk of splitControlMessage(text, ++this.controlChunkId)) channel.send(JSON.stringify(chunk));
+    } catch (error) {
+      // A control send failure must not abort frame/native processing; report it
+      // at a bounded rate instead of throwing through the caller's error path.
+      const now = Date.now();
+      if (now - this.lastControlError > 2000) {
+        this.lastControlError = now;
+        console.error(`[agent] Control send failed: ${errorMessage(error)}`);
+      }
+    }
   }
 
   private signal(message: SignalMessage): void {

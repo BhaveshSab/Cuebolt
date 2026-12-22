@@ -23,3 +23,12 @@ benchmarks/smoke-artifacts/
 benchmarks/*.png
 /cuebolt-source.zip
 /uploads/
+benchmarks/step7/
+benchmarks/step8/
+benchmarks/step7-trials/
+.perch/
+benchmarks/*.mkv
+benchmarks/*.mp4
+benchmarks/real-*.json
+benchmarks/real-*.jsonl
+benchmarks/windows-*.json

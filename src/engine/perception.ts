@@ -421,7 +421,7 @@ export function compactKind(element: UiElement): string {
   return KIND_ABBREVIATIONS[value] ?? 'ctrl';
 }
 
-function compactLabel(label: string): string {
+export function compactLabel(label: string): string {
   return label.replace(/[\r\n|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48);
 }
 

@@ -4,7 +4,12 @@ import { pathToFileURL } from 'node:url';
 
 const START = '<!-- REAL-BENCHMARK-COMPARISON:START -->';
 const END = '<!-- REAL-BENCHMARK-COMPARISON:END -->';
-const EXPECTED_MODEL = 'gemini-3.5-flash-lite';
+const EXPECTED_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const PROVIDERS = new Set(['gemini', 'deepseek']);
+
+function providerOf(payload) {
+  return payload?.provider ?? payload?.contract?.provider ?? 'gemini';
+}
 
 function finite(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
@@ -164,7 +169,13 @@ function validatePair(sequential, concurrent) {
   if (sequential.mode !== 'sequential' || concurrent.mode !== 'concurrent') {
     throw new Error('Input order must be sequential JSON followed by concurrent JSON');
   }
-  const fields = ['model', 'instruction', 'targetTitle', 'multiStep', 'mediaIncluded', 'captureMedia', 'fullUiaTree', 'require34', 'expectedSteps', 'iterations', 'warmupIterations', 'latencyBucket', 'metricDefinitions'];
+  const sequentialProvider = providerOf(sequential);
+  const concurrentProvider = providerOf(concurrent);
+  if (!PROVIDERS.has(sequentialProvider)) throw new Error(`Unsupported benchmark provider: ${sequentialProvider}`);
+  if (sequentialProvider !== concurrentProvider) {
+    throw new Error(`Benchmark provider mismatch: sequential=${sequentialProvider}, concurrent=${concurrentProvider}; both modes must use the same provider`);
+  }
+  const fields = ['provider', 'model', 'instruction', 'targetTitle', 'multiStep', 'mediaIncluded', 'captureMedia', 'fullUiaTree', 'require34', 'expectedSteps', 'iterations', 'warmupIterations', 'latencyBucket', 'metricDefinitions'];
   for (const field of fields) {
     if (JSON.stringify(sequential[field]) !== JSON.stringify(concurrent[field])) {
       throw new Error(`Benchmark configuration mismatch for ${field}; rerun both modes with identical settings`);
@@ -175,8 +186,8 @@ function validatePair(sequential, concurrent) {
   if (JSON.stringify(sequential.endpoint ?? null) !== JSON.stringify(concurrent.endpoint ?? null)) {
     throw new Error('Benchmark configuration mismatch for endpoint; rerun both modes against the identical host and region');
   }
-  if (sequential.model !== EXPECTED_MODEL || concurrent.model !== EXPECTED_MODEL) {
-    throw new Error(`The real comparison requires exactly ${EXPECTED_MODEL}`);
+  if (sequentialProvider === 'gemini' && (sequential.model !== EXPECTED_GEMINI_MODEL || concurrent.model !== EXPECTED_GEMINI_MODEL)) {
+    throw new Error(`The Gemini real comparison requires exactly ${EXPECTED_GEMINI_MODEL}`);
   }
   if (sequential.multiStep !== true || concurrent.multiStep !== true) {
     throw new Error('The real comparison requires the same opt-in NDJSON multi-step prompt in both modes');
@@ -184,10 +195,42 @@ function validatePair(sequential, concurrent) {
   if (!sequential.contract || !concurrent.contract) {
     throw new Error('Both real benchmark files require a credential-free allowlist/adapter contract');
   }
-  for (const field of ['allowlistSha256', 'allowlistCount', 'adapterSha256', 'native']) {
+  for (const field of ['provider', 'allowlistSha256', 'allowlistCount', 'adapterSha256', 'native']) {
     if (JSON.stringify(sequential.contract[field]) !== JSON.stringify(concurrent.contract[field])) {
       throw new Error(`Benchmark contract mismatch for ${field}; rerun both modes with the identical allowlist and adapters`);
     }
+  }
+  if (sequentialProvider === 'deepseek') {
+    if (typeof sequential.model !== 'string' || !sequential.model.trim() || sequential.model !== concurrent.model) {
+      throw new Error('DeepSeek comparison requires the same explicit model ID in both modes');
+    }
+    const left = sequential.contract.adapter ?? {};
+    const right = concurrent.contract.adapter ?? {};
+    if (left.provider !== 'deepseek' || right.provider !== 'deepseek') {
+      throw new Error('DeepSeek comparison requires contract.adapter.provider=deepseek in both artifacts');
+    }
+    for (const field of ['thinking', 'reasoningEffort', 'imageDetail', 'mediaMode', 'endpointHost', 'endpointLocation', 'baseUrlSha256', 'transport']) {
+      if (JSON.stringify(left[field] ?? null) !== JSON.stringify(right[field] ?? null)) {
+        throw new Error(`Benchmark DeepSeek ${field} mismatch; rerun both modes with the same provider settings and endpoint`);
+      }
+    }
+    if (left.thinking !== 'enabled' && left.thinking !== 'disabled') {
+      throw new Error('DeepSeek comparison requires an explicit thinking mode (enabled or disabled) in the contract');
+    }
+    if (left.thinking === 'enabled' && !left.reasoningEffort) {
+      throw new Error('DeepSeek comparison with thinking=enabled requires a recorded reasoningEffort');
+    }
+    if (left.thinking === 'disabled' && left.reasoningEffort != null) {
+      throw new Error('DeepSeek comparison with thinking=disabled must not record a reasoningEffort');
+    }
+  }
+  const declaredCohort = (payload) => payload.cohort?.declaredBucket ?? payload.latencyBucket ?? null;
+  if (declaredCohort(sequential) !== declaredCohort(concurrent)) {
+    throw new Error('Benchmark cohort mismatch: sequential and concurrent must declare the same latency bucket');
+  }
+  const observedRoutes = (payload) => JSON.stringify([...new Set((payload.runs ?? []).flatMap((run) => run.observedRoutes ?? []))].sort());
+  if (observedRoutes(sequential) !== observedRoutes(concurrent)) {
+    throw new Error('Benchmark cohort mismatch: observed command routes differ between sequential and concurrent');
   }
   for (const [name, payload] of [['sequential', sequential], ['concurrent', concurrent]]) {
     if (!/^[a-f0-9]{64}$/.test(payload.contract.allowlistSha256) || !/^[a-f0-9]{64}$/.test(payload.contract.adapterSha256)) {
@@ -370,10 +413,16 @@ export function compareBenchmarkPayloads(sequential, concurrent) {
       (run.providerRequests ?? []).some((request) => request.mediaIncluded === true && request.route === 'vision'));
     if (!visionObserved) warnings.push('Vision was requested but no provider request recorded mediaIncluded=true with route=vision; do not claim a vision run passed.');
   }
+  const adapter = sequential.contract?.adapter ?? {};
   const comparison = {
     kind: 'cuebolt-real-benchmark-comparison-v1',
     generatedAt: new Date().toISOString(),
+    provider: providerOf(sequential),
     model: sequential.model,
+    thinking: adapter.thinking ?? null,
+    reasoningEffort: adapter.reasoningEffort ?? null,
+    imageDetail: adapter.imageDetail ?? null,
+    endpointHost: adapter.endpointHost ?? null,
     instruction: sequential.instruction,
     targetTitle: sequential.targetTitle,
     warmupIterations: sequential.warmupIterations ?? 0,
@@ -421,7 +470,7 @@ export async function updateReadme(path, markdown, comparison) {
   const current = await readFile(destination, 'utf8');
   const section = [
     START,
-    '### Real paired Calculator benchmark',
+    `### Real paired Calculator benchmark — ${comparison.provider === 'deepseek' ? `DeepSeek ${comparison.model}${comparison.thinking ? ` (thinking=${comparison.thinking})` : ''}` : `Gemini ${comparison.model}`}`,
     '',
     `Generated ${comparison.generatedAt} from the raw sequential/concurrent JSON runs.`,
     '',
@@ -431,7 +480,7 @@ export async function updateReadme(path, markdown, comparison) {
     '',
     ...comparison.warnings.map((warning) => `> **Evidence note:** ${warning}`),
     '',
-    'Latency is final intent to first native acknowledgement, not verified Calculator task success. Both modes must use the same model, prompt policy, target, media setting, and allowlist.',
+    `Latency is final intent to first native acknowledgement, not verified Calculator task success. Both modes used provider=${comparison.provider}, model=${comparison.model}${comparison.provider === 'deepseek' ? `, thinking=${comparison.thinking}, imageDetail=${comparison.imageDetail ?? 'default'}` : ''} with the same prompt policy, target, media setting, and allowlist.`,
     END,
   ].join('\n');
   const hasStart = current.includes(START);

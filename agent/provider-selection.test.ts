@@ -124,9 +124,9 @@ test('agent health and public config report DeepSeek selection without exposing 
   });
 });
 
-function runBenchmarkCli(directory: string, environment: Record<string, string>) {
+function runBenchmarkCli(directory: string, environment: Record<string, string>, extraArgs: string[] = []) {
   return spawnSync(process.execPath, [
-    '--import', import.meta.resolve('tsx'), resolve('scripts/real-benchmark.ts'), '--mode=sequential',
+    '--import', import.meta.resolve('tsx'), resolve('scripts/real-benchmark.ts'), ...extraArgs.length ? extraArgs : ['--mode=sequential'],
   ], {
     cwd: directory,
     env: {
@@ -151,19 +151,53 @@ test('real benchmark CLI refuses dry-run before loading credentials or touching 
   }
 });
 
-test('real benchmark CLI refuses DeepSeek selection instead of relabeling paired evidence', () => {
-  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-benchmark-provider-refusal-'));
+test('real benchmark CLI accepts DeepSeek selection and reaches native configuration validation', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-benchmark-provider-deepseek-'));
   try {
     const result = runBenchmarkCli(directory, {
       AGENT_DRY_RUN: 'false',
       AGENT_PAIRING_CODE: '0123456789abcdef',
       AGENT_MODEL_PROVIDER: 'deepseek',
+      DEEPSEEK_MODEL: 'deepseek-flash',
       DEEPSEEK_THINKING: 'disabled',
     });
     assert.equal(result.status, 1, result.stderr);
-    assert.match(result.stderr, /Gemini-locked/);
-    assert.match(result.stderr, /must not be relabeled as benchmark evidence/);
-    assert.doesNotMatch(result.stderr, /requires Windows/, 'provider refusal is reachable before the platform guard');
+    assert.doesNotMatch(result.stderr, /Gemini-locked/, 'DeepSeek must no longer be locked out of the real benchmark');
+    assert.match(result.stderr, /WINDOWS_AGENT_PATH is required/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('real benchmark CLI requires an explicit DeepSeek model and rejects mixed multi-step prompt modes', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-benchmark-deepseek-guards-'));
+  const base: Record<string, string> = {
+    AGENT_DRY_RUN: 'false',
+    AGENT_PAIRING_CODE: '0123456789abcdef',
+    AGENT_MODEL_PROVIDER: 'deepseek',
+    DEEPSEEK_THINKING: 'disabled',
+    DEEPSEEK_API_KEY: 'dummy-deepseek-secret',
+    WINDOWS_AGENT_PATH: 'C:////cuebolt////native////WindowsAgent////publish////win-x64////Cuebolt.WindowsAgent.exe',
+    AGENT_ALLOWED_TARGETS: 'One,Two,Plus',
+    AGENT_REQUIRE_APPROVAL: 'false',
+  };
+  try {
+    const missingModel = runBenchmarkCli(directory, base, ['--mode=sequential', '--allow-unattended-input']);
+    assert.equal(missingModel.status, 1, missingModel.stderr);
+    assert.match(missingModel.stderr, /DEEPSEEK_MODEL must be set explicitly/);
+    assert.doesNotMatch(missingModel.stderr, /Gemini-locked/);
+
+    const mixedMode = runBenchmarkCli(directory, {
+      ...base,
+      DEEPSEEK_MODEL: 'deepseek-flash',
+      AGENT_MULTI_STEP: 'true',
+    }, ['--mode=sequential', '--single-step', '--allow-unattended-input']);
+    assert.equal(mixedMode.status, 1, mixedMode.stderr);
+    if (process.platform === 'win32') {
+      assert.match(mixedMode.stderr, /AGENT_MULTI_STEP=false/);
+    } else {
+      assert.match(mixedMode.stderr, /requires Windows/);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

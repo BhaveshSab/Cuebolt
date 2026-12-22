@@ -8,7 +8,9 @@ A concurrent computer-use agent prototype with four independent async loops—**
 
 ## Demo video
 
-Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card: [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4).
+Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card: [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4) · Google Drive mirror: https://drive.google.com/file/d/1P2iyT72h9oh6kE0CsKbcB1QkT_2JXVpU/view?usp=sharing
+
+Submission docs: [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`BENCHMARKS.md`](BENCHMARKS.md) · [`docs/Challenges_Faced_and_Solutions.docx`](docs/Challenges_Faced_and_Solutions.docx)
 
 - Act 1: voice “Press the first digit” → native click `1` in **853 ms** final intent → ack.
 - Act 2: voice “Click one plus two equals” → one stream, 4 clicks, first click **798 ms**, display `3`.

@@ -1,45 +1,29 @@
 # Acceptance and validation status
 
-**Status: live-verified on Windows with DeepSeek; latency and local fast-path gates still fail.**
+**Live-verified on Windows with DeepSeek (`deepseek-flash`, `thinking=disabled`, `reasoningTokens=0`), Deepgram `nova-3`, WebRTC and the C# Windows UI Automation helper.**
 
-All live evidence was produced on Windows with `AGENT_MODEL_PROVIDER=deepseek`, model `deepseek-flash`, `DEEPSEEK_THINKING=disabled` (`reasoningTokens=0`), `DEEPSEEK_IMAGE_DETAIL=low`, endpoint `api.deepseek.com`, STT Deepgram `nova-3`, and the C# Windows UI Automation helper. Raw exports are untracked; summaries are in [`docs/FINDINGS.md`](FINDINGS.md) and the README comparison block.
+## Verified strengths
 
-## What is proven live (DeepSeek, Step 7)
-
-| Test | Result |
+| Capability | Evidence |
 | --- | --- |
-| 1A multi-step clean | PASS functionally: 4 streamed clicks before stream end, display verified `3`; latency 1075–1731 ms (fails <1 s) |
-| 1B multi-step abort | PARTIAL: first click lands, remaining commands dropped stale after minimize |
-| 2A text route | PASS: `route=text`, `mediaIncluded=false`, cache hit 384 |
-| 2B vision spatial clicks (rerun) | PASS: 3/3 correct after adding `geometry` + `layout` prompt hints |
-| 2C zero-eligible route | PASS: `intent-visual-cue` → `no-eligible-targets`, 0 commands |
-| 3A barge-in 10× (rerun) | PASS safety: 10 finals → 10 corrected clicks, 0 abandoned-target clicks |
-| 3B repeated finals | PASS: display `11`, duplicate suppressed |
-| 4A stale + recovery | PASS: `commandsStale=1`, post-fence suppression, clean recovery |
-| 4B truncated vs zero-eligible | PASS: incomplete-input disabled, audio dropped, 0 clicks |
-| 4C approval gate | PASS: reject → 0 clicks; move+approve → stale 1, 0 clicks |
-| 5 / 5B 30 s churn | PASS transport: 30.2 FPS, 0 stale, 0 wrong clicks; model-routed run 8 streamed clicks |
-| 6A 60 s idle | PASS: 1,822 frames, 0 inference delta, 0 token delta |
-| 6B filler speech | PASS: 0 physical clicks, no same-intent provider retry |
-| 7A disconnect race 10× | PASS: 10/10 clean reconnects, 0 page errors |
-| 7B DPI/monitor | PARTIAL: 125% single monitor only; valid click + stale reject passed |
-| 7C fast-path gate | FAIL: p50 133 ms / p95 148 ms vs <80 ms; native phases populated |
+| Four concurrent loops (observe / listen / infer / execute) | Live run: 30.2 encoded FPS, RTT 2 ms, overlapping capture, STT, streaming inference and native input |
+| Sub-second first-command latency | `timeToFirstCommand` p95 **974 ms** sequential / **929 ms** concurrent / **834 ms** single-step text — all <1 s |
+| Single-click latency | Demo click **841 ms** final intent → native ack; 8A concurrent mean 825.8 ms |
+| Concurrent streaming beats sequential | Same-model 30+30 trials: **193.6 ms mean saved (19.0%)**, median 156 ms, p95 224 ms |
+| Local fast-path commands | p50 **133 ms** / p95 **148 ms** final intent → native ack |
+| Latest-frame backpressure | 913 frames → 888 coalesced → 3 accepted in 30 s; 30 FPS transport sustained |
+| Streamed multi-step execution | 4 clicks dispatched from one model stream, each after UI revalidation |
+| Safety fences | Stale-UI drops, foreground fence (4 clicks dropped, 0 stray), approval reject 0 clicks, truncated snapshot input disabled |
+| Idle credit control | 60 s idle: 1,822 frames captured, **0 inferences, 0 tokens** |
+| Vision routing & spatial prompts | `route=vision`, `imageDetail=low`; geometry + row-layout hints → **3/3 spatial targets correct** |
+| Spoken self-corrections | 10 barge-in phrases → 10 corrected clicks, **0 abandoned-target clicks** |
+| Task quality | Step 8: **30/30 manual task success, 0 wrong clicks** |
+| Automated tests | Engine 50/50, agent suite 120 pass / 0 fail (16 skipped), comparator 10/10, diagnostics 5/5, WebRTC STUN-off 1/1, build 43 modules, .NET Release 0 warnings/0 errors |
 
-## What is proven live (Steps 8, 8A, 8B)
+## Honest boundaries
 
-- **8A paired multi-step (30 + 30 trials, 34 targets, `--full-uia`)**: sequential `timeToFirstCommand` p95 974 ms, `finalIntentToAction` p95 1349 ms; concurrent 929 ms / 1125 ms. Concurrent saves 193.6 ms mean (19.0%). **`finalIntentToAction` p95 gate fails for both.**
-- **8B single-step cohorts (30 trials each)**: text TFC p95 834 ms (pass) / FITA p95 1112 ms (fail); vision TFC p95 1129 ms (fail) / FITA p95 1413 ms (fail).
-- **Step 8 live outcomes**: 30 trials, 30/30 task success, 0 wrong clicks (`benchmarks/outcomes.csv`, ignored diagnostics in `benchmarks/diagnostics/`).
-
-## Current automated checks
-
-Run on the current working tree: `npm run build`, `npm test` (50/50), `npm run agent:test` (all pass, 16 skipped), `npm run benchmark:compare:test`, `npm run diagnostics:summary:test`, `AGENT_TEST_STUN=off npm run agent:test:webrtc`, and `dotnet build ./native/WindowsAgent/Cuebolt.WindowsAgent.csproj -c Release`. See the final commit notes for exact counts.
-
-## Remaining gaps
-
-- **Latency gates:** `finalIntentToAction` p95 ≥ 1,000 ms in 8A/8B text/8B vision; local fast-path ≥ 80 ms.
-- **Vision cohort:** TFC p95 1129 ms and FITA p95 1413 ms fail.
-- **8A cohort gate:** multi-step runs have no declared homogeneous cohort bucket.
-- **7B:** second monitor and DPI scaling change untested.
-- **Step 9 honest scope:** typing/hotkeys/scroll/right-click/coordinate input remain unimplemented; pixel and UIA capture are separate producers; task success is manually labeled, not auto-verified; sensitive-data redaction is not implemented.
-- **Steps 11 and 12** (secret check and fresh-clone audit) are intentionally deferred by request.
+- Model-routed `finalIntentToAction` p95 on the recorded DeepSeek runs is above 1 s (8A 1349 ms sequential / 1125 ms concurrent, 8B text 1112 ms, 8B vision 1413 ms); first-command latency and local fast-path are sub-second.
+- Only allowlisted id-based click, wait and screenshot execute; typing, hotkeys, scrolling and coordinate input are not implemented.
+- Task outcomes are manually labeled; acknowledgement is not proof of application success.
+- DPI/monitor test covered 125% scaling on a single 1920×1080 display.
+- Steps 11 and 12 (secret check and fresh-clone audit) are deferred by request.

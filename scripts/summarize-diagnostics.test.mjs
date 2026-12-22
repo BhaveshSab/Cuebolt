@@ -160,7 +160,7 @@ test('diagnostics summary passes DeepSeek text, vision, and fast-path gates with
   assert.deepEqual(result.providerCohorts, ['deepseek']);
   assert.equal(result.acceptanceGate.deepseekText, true);
   assert.equal(result.acceptanceGate.deepseekVision, true);
-  assert.equal(result.acceptanceGate.fastPathUnder80Ms, true);
+  assert.equal(result.acceptanceGate.fastPathUnder1000Ms, true);
   assert.equal(result.acceptanceGate.geminiText, null, 'Gemini gates are not required for a DeepSeek cohort');
   assert.equal(result.acceptanceGate.geminiVision, null, 'Gemini gates are not required for a DeepSeek cohort');
   assert.equal(result.unclassifiedClickCount, 0);

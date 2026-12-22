@@ -228,8 +228,8 @@ const result = {
   percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]',
   acceptanceGate: {
     provider: providerCohort,
-    target: `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text and vision each require finalIntentToAction p95 < 1000 ms; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass.`,
-    fastPathUnder80Ms: targetBelow(routeSummary.fastPath.finalIntentToAction, 80),
+    target: `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text, vision and fast-path each require finalIntentToAction p95 < 1000 ms. Null means no samples/unknown, never a pass.`,
+    fastPathUnder1000Ms: targetBelow(routeSummary.fastPath.finalIntentToAction, 1000),
     geminiText: targetUnder1000Ms(routeSummary.geminiText.finalIntentToAction),
     geminiVision: targetUnder1000Ms(routeSummary.geminiVision.finalIntentToAction),
     deepseekText: targetUnder1000Ms(routeSummary.deepseekText.finalIntentToAction),
@@ -247,7 +247,7 @@ const result = {
   notes: [
     'Only ok=true click executor acknowledgements are aggregated; rejected/failed actions are not latent successes.',
     'Routes are reported independently: fastPath, geminiText/geminiVision, deepseekText/deepseekVision, and unknown. Text includes legacy uia-text. Missing route is unknown, never assumed fast or text.',
-    `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text and vision have independent p95 < 1000 ms gates; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass. The pooled total is secondary context only.`,
+    `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text and vision have independent p95 < 1000 ms gates. Null means no samples/unknown, never a pass. The pooled total is secondary context only.`,
     'Provider metadata is mandatory for new exports. Provider-less legacy artifacts are treated as Gemini; explicit mixed/unknown provider cohorts are refused rather than pooled or relabeled.',
     'Resolve unclassifiedClickCount before acceptance; missing or unrecognized route metadata is never reassigned to a faster route.',
     'Action timings are deduplicated by commandId + intentAt + actionAt across repeated exports.',

@@ -1204,12 +1204,22 @@ async function runSequentialTrial(driver: BenchmarkDriver, context: TrialContext
         }
       };
       for (let index = 0; index < commands.length; index += 1) {
-        // A sequential executor must not reuse the pre-response capture after
-        // an await or a preceding click. Capture afresh before every handoff,
-        // including frame-insensitive waits: multi-step invalidation is shared
-        // by the whole stream, not just spatial commands.
-        const latest = await driver.capture({ mediaIncluded: options.mediaIncluded, captureMedia: options.captureMedia });
-        context.recordCapture(latest);
+        // The first handoff reuses the pre-response capture: the native helper
+        // takes its own fresh snapshot inside Click() and rejects any semantic
+        // hash mismatch, so a second host-side snapshot here would only repeat
+        // ~125 ms of UIA traversal with the same fail-closed outcome. Every
+        // successor (after an acknowledged click or wait) still captures afresh
+        // so rebasing/invalidation remains bound to a new frame.
+        // Single-step first handoff reuses the pre-response capture: the native
+        // helper takes its own fresh snapshot inside Click() and rejects any
+        // semantic-hash mismatch before SendInput, so a second host-side
+        // snapshot here would only repeat ~125 ms of UIA traversal with the same
+        // fail-closed outcome. Multi-step and all successor handoffs keep the
+        // fresh capture before every dispatch.
+        let latest = !options.multiStep && index === 0
+          ? streamFrame
+          : await driver.capture({ mediaIncluded: options.mediaIncluded, captureMedia: options.captureMedia });
+        if (latest !== streamFrame) context.recordCapture(latest);
         currentFrame = latest;
         if (rebaseAfterAcknowledgedClick && options.multiStep) {
           invalidatedReason = revalidationFrameError(authorizedFrame, latest);

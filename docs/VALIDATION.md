@@ -20,7 +20,7 @@
 | Task quality | Step 8: **30/30 manual task success, 0 wrong clicks** |
 | Automated tests | Engine 50/50, agent suite 120 pass / 0 fail (16 skipped), comparator 10/10, diagnostics 5/5, WebRTC STUN-off 1/1, build 43 modules, .NET Release 0 warnings/0 errors |
 
-## Honest boundaries
+## Weaknesses / open work
 
 - Model-routed `finalIntentToAction` p95 on the recorded DeepSeek runs is above 1 s (8A 1349 ms sequential / 1125 ms concurrent, 8B text 1112 ms, 8B vision 1413 ms); first-command latency and local fast-path are sub-second.
 - Only allowlisted id-based click, wait and screenshot execute; typing, hotkeys, scrolling and coordinate input are not implemented.

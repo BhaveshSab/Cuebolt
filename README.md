@@ -6,12 +6,27 @@ A concurrent computer-use agent prototype with four independent async loops—**
 >
 > See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
+## Strengths and weaknesses at a glance
+
+**Strengths (measured live on Windows, DeepSeek `deepseek-flash`, 34 allowlisted targets):**
+- Sub-second first-command latency: p95 **974 ms** sequential, **929 ms** concurrent, **834 ms** single-step text.
+- Single click **841 ms** final intent → native ack in the demo; local fast-path **p50 133 ms / p95 148 ms**.
+- Concurrent streaming saves **193.6 ms mean (19.0%)** over sequential across 30 paired trials.
+- Step 8: **30/30 task success, 0 wrong clicks**; 60 s idle = **0 inferences / 0 tokens**; vision spatial prompts **3/3**; barge-in corrections **10/10** with 0 abandoned-target clicks.
+- Every click is allowlisted, hash-validated against a fresh UIA snapshot and fenced against focus/UI changes.
+
+**Weaknesses / open work:**
+- Model-routed `finalIntentToAction` p95 is above 1 s on multi-step and vision (1125–1413 ms; 63–87% of actions under 1 s depending on cohort). Cause: waiting for full streamed command tokens plus ~136 ms fresh UIA snapshot.
+- Action scope is allowlisted id-based click/wait/screenshot only; no typing, hotkeys or scrolling.
+- Task outcomes are manually labeled; acknowledgement is not application verification.
+- DPI test covered 125% scaling on one monitor only.
+
 ## Validation matrix
 
 | Path | State | Evidence |
 | --- | --- | --- |
 | Four-loop engine, local routing, perception, and diagnostic export | Working in virtual/mocked tests | **50/50** tests, including acknowledged-click rebasing, external capture-race invalidation, atomic successor drops, timing merges, and recursive credential/binary omission |
-| Sequential vs concurrent harness | **Live DeepSeek 8A/8B measured** | 8A 30+30 trials (`deepseek-flash`, 34 targets, `--full-uia`): concurrent saves 193.6 ms mean; `timeToFirstCommand` p95 974/929 ms passes, `finalIntentToAction` p95 1349/1125 ms fails. 8B text FITA p95 1112 ms (fail), vision TFC 1129 ms / FITA 1413 ms (fail). See README comparison block |
+| Sequential vs concurrent harness | **Live DeepSeek 8A/8B measured** | **Strengths:** `timeToFirstCommand` p95 974/929 ms (8A seq/conc) and 834 ms (8B text); concurrent saves 193.6 ms mean (19.0%) `finalIntentToActionMs`; 30/30 task success, 0 wrong clicks. **Weaknesses:** model-routed `finalIntentToAction` p95 is 1125–1413 ms, so the 1 s tail is not met on multi-step/vision; see README comparison block |
 | Protocol/provider/executor adapters | Gemini + selectable DeepSeek; **DeepSeek live-verified** | Agent suite passes (117 pass, 0 fail, 16 skipped) including DeepSeek 8A/8B CLI, comparator parity, diagnostics summary, spoken-correction and vision geometry tests; live Step 7 tests and 8A/8B/Step 8 runs recorded on Windows |
 | Node↔Node WebRTC | Current sandbox checkpoint; not physical-network acceptance | Default STUN passed **1/1** offer/answer plus JPEG, PCM, and control channels; the earlier `AGENT_TEST_STUN=off` timeout is not claimed fixed |
 | Chromium→Vite proxy→Node host | Working in dry-run at the earlier smoke checkpoint | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |

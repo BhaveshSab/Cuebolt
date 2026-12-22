@@ -6,7 +6,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import type { SignalMessage } from '../src/shared/realProtocol';
 import type { AgentRuntime } from './AgentRuntime';
 import type { AgentConfig } from './config';
-import { validateLiveConfig } from './config';
+import { selectedModel, selectedProvider, validateLiveConfig } from './config';
 import { PeerSession } from './PeerSession';
 
 const MIME: Record<string, string> = {
@@ -134,7 +134,8 @@ export class AgentServer {
         running: this.runtime.isRunning,
         mode: this.runtime.mode,
         native: this.runtime.nativeState,
-        model: this.config.dryRun ? 'loopback' : this.config.gemini.model,
+        model: this.config.dryRun ? 'loopback' : selectedModel(this.config),
+        provider: this.config.dryRun ? 'dry-run' : selectedProvider(this.config),
         stt: this.config.dryRun ? 'typed-input-only' : this.config.deepgram.model,
         iceServers: this.config.iceServers,
         requireApproval: this.config.requireApproval,

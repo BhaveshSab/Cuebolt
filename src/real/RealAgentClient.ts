@@ -29,6 +29,7 @@ export interface RealSnapshot {
   dryRun: boolean;
   native: string;
   model: string;
+  provider: 'unknown' | 'dry-run' | 'gemini' | 'deepseek';
   stt: string;
   screenActive: boolean;
   micActive: boolean;
@@ -56,6 +57,7 @@ interface PublicHostConfig {
   dryRun: boolean;
   native: string;
   model: string;
+  provider?: 'dry-run' | 'gemini' | 'deepseek';
   stt: string;
   iceServers: RTCIceServer[];
   requireApproval: boolean;
@@ -67,6 +69,7 @@ const initialSnapshot = (): RealSnapshot => ({
   dryRun: true,
   native: 'unknown',
   model: 'unknown',
+  provider: 'unknown',
   stt: 'unknown',
   screenActive: false,
   micActive: false,
@@ -247,7 +250,7 @@ export class RealAgentClient {
     const configResponse = await fetch('/agent/config');
     if (!configResponse.ok) throw new Error('Agent host is not reachable through /agent/config');
     const config = await configResponse.json() as PublicHostConfig;
-    this.update({ dryRun: config.dryRun, native: config.native, model: config.model, stt: config.stt });
+    this.update({ dryRun: config.dryRun, native: config.native, model: config.model, provider: config.provider ?? 'unknown', stt: config.stt });
 
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const socket = new WebSocket(`${protocol}//${location.host}/agent/ws`);
@@ -331,7 +334,7 @@ export class RealAgentClient {
   private acceptHostMessage(message: HostControlMessage): void {
     switch (message.type) {
       case 'ready':
-        this.update({ dryRun: message.dryRun, native: message.native, model: message.model, stt: message.stt, detail: message.dryRun ? 'Dry-run runtime ready; no OS input.' : 'Live runtime ready.' });
+        this.update({ dryRun: message.dryRun, native: message.native, model: message.model, provider: message.provider ?? 'unknown', stt: message.stt, detail: message.dryRun ? 'Dry-run runtime ready; no OS input.' : 'Live runtime ready.' });
         break;
       case 'status': {
         const native = message.state.startsWith('native:') ? message.state.slice('native:'.length) : undefined;

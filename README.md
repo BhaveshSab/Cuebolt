@@ -1,8 +1,10 @@
 # Cuebolt — Operation Theater
 
-A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini, Deepgram, and a Windows UI Automation helper.
+A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini or DeepSeek, Deepgram, and a Windows UI Automation helper.
 
 > **Current boundary:** the virtual/router orchestration, deterministic adapters, HTTP/2 transport tests, and browser↔Node dry-run transport are executable and tested. The current Windows helper source compiles with the cached .NET 8 SDK (**0 warnings/errors**), but has not run on a physical Windows desktop. Live provider acceptance, physical devices, native input, task quality, and a real paired sequential/concurrent run remain unvalidated. The saved real-evidence summary has p95 **1,723 ms**, so the real p95 < 1,000 ms gate is **failing**, not merely unmeasured. Simulated benchmarks and fake-native fixtures are not real-world evidence.
+>
+> **Current working-tree DeepSeek adapter checkpoint:** the interactive host now supports explicitly selected DeepSeek Chat Completions alongside Gemini. Model and thinking/effort are user-configured with no DeepSeek defaults. The current Linux/mock checkpoint passes **50/50 engine/real**, **126/126 agent** (including 11 DeepSeek adapter and 6 provider-selection/guard tests), **8/8 comparator**, **4/4 diagnostics**, **1/1 WebRTC**, TypeScript/Vite **43 modules**, and native Release **0 warnings/errors**. No DeepSeek API request, physical Windows run, live latency, or task-quality acceptance was performed; the saved real p95 remains **1,723 ms** and the `<1,000 ms` gate still fails.
 >
 > **2026-12-21 performance/diagnostics validation checkpoint — validated code revision `8172045743bc1a50e1856fa10542a2a9c87f983d`:** TypeScript and the production build passed (43 modules), with **50/50 engine/real**, **97/97 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests; native Release compilation passed with **0 warnings/errors**. The code revision is published on `origin/main`; these are Linux correctness/mock results only, not Windows acceptance. Metadata batching, completion-chained polling, and the new IPC phases have no physical UIA or paired timing measurement, so no speedup or residual attribution is claimed. The positive 34-element Calculator test uses a fake native fixture; it is not physical UIA, JPEG-capture, live-provider, or `mediaIncluded:true` acceptance. A later documentation-only commit may advance HEAD without changing this code evidence, so record the actual `git rev-parse HEAD` and `git status --short` before citing any checkout.
 >
@@ -18,12 +20,12 @@ A concurrent computer-use agent prototype with four independent async loops—**
 | --- | --- | --- |
 | Four-loop engine, local routing, perception, and diagnostic export | Working in virtual/mocked tests | **50/50** tests, including acknowledged-click rebasing, external capture-race invalidation, atomic successor drops, timing merges, and recursive credential/binary omission |
 | Sequential vs concurrent harness | Real driver implemented; injected fixtures only | Deterministic sequential/concurrent, single-step/warm-up/coverage/cohort, capture-serialization, metadata/foreground/allowlist/atomic-remainder, and evidence-gate tests pass; **no real paired or single-step Windows/provider artifact exists**. The older simulated result remains in `benchmarks/latest.json` |
-| Protocol/provider/executor adapters | Implemented; deterministic tests pass | **106/106** agent tests at published code revision `436828c…`, including explicit native acknowledgement, media hashes, late timing snapshots, failed-run gates, HTTP/2 races, IPC phases, runtime polling/session races, and benchmark cohort/coverage regressions |
+| Protocol/provider/executor adapters | Gemini + selectable DeepSeek implemented; deterministic tests pass | **126/126** agent tests in the current working tree, including 11 mocked DeepSeek tests and 6 provider-selection/server/benchmark-guard tests, explicit native acknowledgement, media hashes, late timing snapshots, failed-run gates, HTTP/2 races, IPC phases, runtime polling/session races, and benchmark cohort/coverage regressions. The published `436828c…` checkpoint remains **106/106**; no live DeepSeek acceptance is implied |
 | Node↔Node WebRTC | Current sandbox checkpoint; not physical-network acceptance | Default STUN passed **1/1** offer/answer plus JPEG, PCM, and control channels; the earlier `AGENT_TEST_STUN=off` timeout is not claimed fixed |
 | Chromium→Vite proxy→Node host | Working in dry-run at the earlier smoke checkpoint | Real browser signaling, WebRTC, typed instruction, complete command, dry-run action receipt |
 | Chromium screen/microphone capture | Transport tested with Chromium fake devices | JPEG and 16 kHz PCM observed; drop counters exercised; no browser errors |
 | Windows UI Automation / `SendInput` helper | Current source builds; **unrun on physical Windows** | Cached .NET 8 Release build passed with **0 warnings/errors**; no physical-input claim |
-| Live Gemini + Deepgram + physical hardware + native click | **Not validated to acceptance standard** | Mocked/injected checks and native compilation only; manual Windows/provider gates remain |
+| Live Gemini or DeepSeek + Deepgram + physical hardware + native click | **Not validated to acceptance standard** | Mocked/injected checks and native compilation only; manual Windows/provider gates remain. DeepSeek has mocked contract coverage only |
 | Real p50/p95/p99 and wrong-click rate | **Saved latency evidence fails; quality unlabeled** | Four earlier acknowledged clicks: p50 928 ms, p95/p99 1,723 ms; new representative runs and manual outcome labels required |
 
 ## Run the virtual lab
@@ -80,6 +82,7 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
    ```dotenv
    AGENT_DRY_RUN=false
    AGENT_PAIRING_CODE=replace-with-at-least-16-random-characters
+   AGENT_MODEL_PROVIDER=gemini
    GEMINI_API_KEY=...
    GEMINI_MODEL=choose-a-current-fast-multimodal-model
    DEEPGRAM_API_KEY=...
@@ -88,11 +91,25 @@ Use a **dedicated test desktop** with non-sensitive content. Screen pixels, micr
    AGENT_REQUIRE_APPROVAL=true
    ```
 
+   To use DeepSeek instead, set `AGENT_MODEL_PROVIDER=deepseek`, remove the requirement for Gemini credentials, and choose your own model/thinking values:
+
+   ```dotenv
+   AGENT_MODEL_PROVIDER=deepseek
+   DEEPSEEK_API_KEY=...
+   DEEPSEEK_MODEL=your-exact-account-model-id
+   DEEPSEEK_THINKING=choose-enabled-or-disabled
+   # DEEPSEEK_REASONING_EFFORT=choose-only-when-enabled
+   # For disabled thinking, leave DEEPSEEK_REASONING_EFFORT unset; the request
+   # omits reasoning_effort rather than sending none.
+   ```
+
+   These are configuration examples, not a model/thinking recommendation or a live compatibility claim. Enabled thinking requires an explicit effort; the adapter never chooses a DeepSeek model or thinking default for you.
+
    Target ids are exact and case-sensitive: UI Automation `AutomationId`, or `name:<Name>` when no AutomationId exists. Inspect a snapshot before allowlisting. Live startup refuses weak/missing pairing, missing provider configuration, a helper protocol failure, an empty allowlist, or missing real capture. It then waits for a stable snapshot of the actual target foreground window; spatial input remains disabled while the snapshot is missing, incomplete, or failing.
 
 4. Run `npm run build` and `npm run agent:host`, then open `http://127.0.0.1:8787` and select **Real agent**. Alternatively use the Vite proxy during development. After **Share screen + mic**, switch to the harmless target window and wait until the console shows **Native: ready** before speaking. The helper is pinged at startup, but frames and spatial input are held until that target snapshot is stable. Early audio/typed intent is dropped rather than queued, and a late snapshot from a disconnected session cannot unlock its replacement.
 
-The current live executor accepts only **allowlisted id-based click, wait, and screenshot** commands. Typing, keys, hotkeys, scrolling, double-click, right-click, shell execution, and arbitrary/coordinate clicks are rejected at execution even if the diagnostic parser can represent them. Gemini calls use streaming HTTP/SSE with a persistent HTTP/2 pool by default (fetch is configurable); Deepgram uses a persistent streaming WebSocket. Optional Gemini `cachedContent` must already exist—the host does not create or manage a cache.
+The current live executor accepts only **allowlisted id-based click, wait, and screenshot** commands. Typing, keys, hotkeys, scrolling, double-click, right-click, shell execution, and arbitrary/coordinate clicks are rejected at execution even if the diagnostic parser can represent them. Gemini calls use streaming HTTP/SSE with a persistent HTTP/2 pool by default (fetch is configurable); DeepSeek uses its OpenAI-compatible streaming Chat Completions endpoint; Deepgram uses a persistent streaming WebSocket. Optional Gemini `cachedContent` must already exist—the host does not create or manage a cache.
 
 ### Native snapshot, polling, and IPC diagnostics
 
@@ -103,6 +120,14 @@ Native polling uses one completion-chained timeout: the configured delay starts 
 ### Gemini 3 prompt/latency controls
 
 When an image is actually attached, Gemini 3 requests default to `generationConfig.mediaResolution: "MEDIA_RESOLUTION_LOW"`; dense UIA-first requests can remain text-only, while sparse scenes, generic visual cues, or `need_vision` can select the downscaled image route. Thinking uses `thinkingLevel`, never `thinkingBudget`: supported models default to `MINIMAL`, documented models without `MINIMAL` use `LOW`, and unknown Gemini 3 aliases receive no automatic thinking field. Older models retain optional `thinkingBudget`. `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` provide explicit overrides; the thinking-level override is accepted only for Gemini 3.x models. Exact `gemini-3.5-flash-lite` (including an optional `models/` prefix, case-insensitively) defaults to **48** output tokens and is capped at **64**; other models retain **512** default/maximum. Unset or blank `GEMINI_MAX_OUTPUT_TOKENS` defers to those adapter defaults. See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the capability table and Vertex configuration.
+
+### DeepSeek provider controls (interactive only)
+
+Set `AGENT_MODEL_PROVIDER=deepseek` and fill `DEEPSEEK_API_KEY`, `DEEPSEEK_MODEL`, and `DEEPSEEK_THINKING`. There is deliberately **no DeepSeek model or thinking default**. Enabled thinking also requires `DEEPSEEK_REASONING_EFFORT` (`low`, `high`, `max`, or documented compatibility values). Disabled thinking requires the effort to be unset; any value, including `none`, is rejected and the Chat Completions request omits `reasoning_effort`. Optional settings cover the base URL, image detail, media mode, output tokens, element limit, and prompt logging; see `.env.example` and [`docs/ADAPTERS.md`](docs/ADAPTERS.md).
+
+DeepSeek uses `POST /chat/completions` with bearer auth and SSE. Final `delta.content` is parsed incrementally; `delta.reasoning_content` is separate telemetry and is never executable or yielded as final content. Single-step requests use JSON-object mode, while opt-in multi-step uses strict flat NDJSON. Inline JPEG/WebP vision and one bounded `need_vision` escalation share the existing prompt/target safety logic. HTTP/rate-limit errors are visible and are not retried. The exact selected model's option/vision support, output quality, token usage, and latency still require a live test.
+
+The panel and diagnostics identify the host-selected provider/model, and new action rows carry an explicit provider. The summarizer keeps `deepseekText`/`deepseekVision` separate from Gemini routes and refuses mixed or unknown provider cohorts; provider-less historical artifacts remain legacy Gemini. The standalone real paired benchmark remains **Gemini-locked** and refuses a DeepSeek-selected environment rather than relabeling evidence. Mocked DeepSeek adapter success is not live-provider, Windows, latency, or task-quality acceptance.
 
 For every app, live prompt targets are bounded, ranked `compactId|kind|label` lines intersected with `AGENT_ALLOWED_TARGETS` by their original UIA identity and filtered for enabled state, positive bounds, and generic interactive metadata. Live compact frames omit raw coordinates, center points, bounds, and native IDs from the prompt; legacy/adapter-only scenes without compact IDs can still use their exact legacy IDs. Compact IDs are local to a hashed native snapshot; the trusted host maps them back to the exact original UIA identity, and the native helper independently rechecks the allowlist, hash, foreground, bounds, hit test, and intent fence. Real structural/noninteractive metadata fails closed; the legacy generic-`card` fallback is limited to scenes without real UIA metadata and an exact allowlist. Adapter-only scenes without a live allowlist retain the narrow `button`/`toggle` capability filter. UI Automation—not pixel OCR—resolves the final click target. After a successful click, the engine suppresses another click to that target within the same intent revision and increments `commandsDuplicate`. A fresh semantic frame can dispatch a different local next step; a failed/dropped local attempt wakes one provider fallback instead of looping forever. Distinct accepted final utterance IDs allow an intentional same-text repeat, while repeated IDs/provider segment retries remain suppressed.
 
@@ -117,9 +142,9 @@ The native helper intentionally targets only the **foreground** window. On one P
 ```bash
 npm run build                 # TypeScript + Vite production bundle (43 modules at this checkpoint)
 npm test                      # 50 engine/real tests
-npm run agent:test            # 106 deterministic adapter/config/transport/runtime/benchmark tests in the follow-up tree
+npm run agent:test            # 126 deterministic adapter/config/provider-selection/transport/runtime/benchmark tests
 npm run benchmark:compare:test # 8 synthetic comparator/README-marker tests in the follow-up tree
-npm run diagnostics:summary:test # 2 native-phase/invalid-evidence summary tests
+npm run diagnostics:summary:test # 4 native-phase/invalid-evidence/provider-cohort summary tests
 npm run agent:test:webrtc     # 1 network-dependent Node WebRTC integration test
 npm run test:all              # engine + agent + summarizer + WebRTC; comparator remains separate
 
@@ -180,7 +205,7 @@ The paired comparator below intentionally remains multi-step-only; do not use it
 
 ## Real paired Calculator benchmark (Windows only; currently unrun)
 
-The opt-in CLI uses the real Gemini adapter and Windows native driver—never the scripted model, virtual executor, coordinate clicks, or a fake-helper fallback. Use a dedicated harmless Calculator desktop. Automation sends real input when the gates pass.
+The opt-in CLI uses the real Gemini adapter and Windows native driver—never the scripted model, virtual executor, coordinate clicks, or a fake-helper fallback. It is intentionally Gemini-locked and refuses `AGENT_MODEL_PROVIDER=deepseek`; interactive DeepSeek testing must not be relabeled as paired benchmark evidence. Use a dedicated harmless Calculator desktop. Automation sends real input when the gates pass.
 
 Prerequisites:
 
@@ -235,7 +260,7 @@ Raw runs and aggregates are in `benchmarks/latest.json`; the dashboard copy is `
 16 kHz PCM mic ──────ordered WebRTC─────┼──→ trusted host / four loops
 typed/approved control ─ordered WebRTC──┘          │
                                                    ├──→ Deepgram streaming STT
-                                                   ├──→ Gemini multimodal SSE
+                                                   ├──→ Gemini multimodal SSE or DeepSeek Chat Completions SSE
                                                    └──→ fenced Windows helper
 ```
 
@@ -256,7 +281,7 @@ src/real/diagnosticsExport.ts  complete bounded JSONL records and recursive sens
 src/components/RealAgentPanel.tsx
 src/shared/realProtocol.ts     channel names, CBF1 framing, limits, control unions
 src/engine/telemetry.ts        first-observed command/request timing merges and derived durations
-agent/                         host, peer session, runtime, Gemini/Deepgram, executors, tests
+agent/                         host, peer session, runtime, Gemini/DeepSeek/Deepgram, executors, tests
 agent/realBenchmark.ts         injectable/real sequential and concurrent drivers and evidence gates
 native/WindowsAgent/           .NET 8 UI Automation / SendInput helper and build script
 public/pcm-worklet.js          mono 16 kHz PCM16 downsampling

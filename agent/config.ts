@@ -7,6 +7,12 @@ import {
   type GeminiThinkingLevel,
   type GeminiTransportMode,
 } from './GeminiModelAdapter';
+import type { DeepSeekImageDetail } from './DeepSeekModelAdapter';
+import type {
+  DeepSeekReasoningEffort,
+  DeepSeekThinking,
+  ModelProvider,
+} from './ProviderTelemetry';
 
 const THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'];
 const MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = [
@@ -17,6 +23,12 @@ const MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = [
 ];
 const MEDIA_MODES: readonly GeminiMediaMode[] = ['auto', 'always', 'never'];
 const TRANSPORT_MODES: readonly GeminiTransportMode[] = ['http2', 'fetch'];
+const MODEL_PROVIDERS: readonly ModelProvider[] = ['gemini', 'deepseek'];
+const DEEPSEEK_THINKING_MODES: readonly DeepSeekThinking[] = ['enabled', 'disabled'];
+const DEEPSEEK_REASONING_EFFORTS: readonly DeepSeekReasoningEffort[] = [
+  'none', 'low', 'high', 'max', 'minimal', 'medium', 'xhigh',
+];
+const DEEPSEEK_IMAGE_DETAILS: readonly DeepSeekImageDetail[] = ['low', 'high', 'original', 'auto'];
 
 function bool(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined) return fallback;
@@ -39,6 +51,13 @@ function lowerEnumValue<T extends string>(value: string | undefined, allowed: re
   const normalized = (value?.trim() || fallback).toLowerCase() as T;
   if (!allowed.includes(normalized)) throw new Error(`${name} must be one of: ${allowed.join(', ')}`);
   return normalized;
+}
+
+function optionalLowerEnumValue<T extends string>(value: string | undefined, allowed: readonly T[], name: string): T | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (!allowed.includes(normalized as T)) throw new Error(`${name} must be one of: ${allowed.join(', ')}`);
+  return normalized as T;
 }
 
 function boundedInteger(value: string | undefined, fallback: number, minimum: number, maximum: number, name: string): number {
@@ -78,6 +97,15 @@ export interface AgentConfig {
   pairingCode: string;
   serveConsole: boolean;
   iceServers: RTCIceServer[];
+  /** Optional only for legacy hand-built fixtures; env loading always sets it. */
+  provider?: ModelProvider;
+  /** Shared interactive runtime settings; legacy fixtures fall back to gemini fields. */
+  runtime?: {
+    multiStep: boolean;
+    minInferenceIntervalMs: number;
+    nativePollIntervalMs: number;
+    fullUiaTree: boolean;
+  };
   gemini: {
     apiKey: string;
     model: string;
@@ -103,6 +131,19 @@ export interface AgentConfig {
     fullUiaTree?: boolean;
     baseUrl: string;
   };
+  /** Separate provider settings; never reused as Gemini credentials or evidence. */
+  deepseek?: {
+    apiKey: string;
+    model: string;
+    baseUrl: string;
+    thinking?: DeepSeekThinking;
+    reasoningEffort?: DeepSeekReasoningEffort;
+    imageDetail?: DeepSeekImageDetail;
+    mediaMode?: GeminiMediaMode;
+    maxOutputTokens?: number;
+    elementLimit?: number;
+    logPrompts?: boolean;
+  };
   deepgram: {
     apiKey: string;
     model: string;
@@ -124,6 +165,29 @@ function iceServers(): RTCIceServer[] {
   } catch {
     throw new Error('AGENT_ICE_SERVERS must be a JSON array of RTCIceServer objects');
   }
+}
+
+export function selectedProvider(config: AgentConfig): ModelProvider {
+  const provider = config.provider ?? 'gemini';
+  if (provider !== 'gemini' && provider !== 'deepseek') {
+    throw new Error(`Unsupported model provider: ${String(provider)}`);
+  }
+  return provider;
+}
+
+export function selectedModel(config: AgentConfig): string {
+  return selectedProvider(config) === 'deepseek'
+    ? (config.deepseek?.model ?? '')
+    : config.gemini.model;
+}
+
+export function providerRuntimeSettings(config: AgentConfig): NonNullable<AgentConfig['runtime']> {
+  return config.runtime ?? {
+    multiStep: config.gemini.multiStep === true,
+    minInferenceIntervalMs: config.gemini.minInferenceIntervalMs ?? 500,
+    nativePollIntervalMs: config.gemini.nativePollIntervalMs ?? 500,
+    fullUiaTree: config.gemini.fullUiaTree === true,
+  };
 }
 
 export function loadConfig(): AgentConfig {
@@ -159,6 +223,28 @@ function readConfig(dryRun: boolean): AgentConfig {
   }
   const port = number(process.env.AGENT_PORT, 8787);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AGENT_PORT must be an integer from 1 to 65535');
+  const provider = lowerEnumValue(process.env.AGENT_MODEL_PROVIDER, MODEL_PROVIDERS, 'AGENT_MODEL_PROVIDER', 'gemini');
+  const legacyMultiStep = bool(process.env.GEMINI_MULTI_STEP, false);
+  const runtime = {
+    multiStep: bool(process.env.AGENT_MULTI_STEP, legacyMultiStep),
+    minInferenceIntervalMs: boundedInteger(
+      process.env.AGENT_MIN_INFERENCE_INTERVAL_MS ?? process.env.GEMINI_MIN_INFERENCE_INTERVAL_MS,
+      500,
+      0,
+      60_000,
+      'AGENT_MIN_INFERENCE_INTERVAL_MS',
+    ),
+    nativePollIntervalMs: boundedInteger(process.env.NATIVE_POLL_INTERVAL_MS, 500, 50, 60_000, 'NATIVE_POLL_INTERVAL_MS'),
+    fullUiaTree: bool(process.env.NATIVE_FULL_UIA_TREE, false),
+  };
+  const deepseekThinking = optionalLowerEnumValue(process.env.DEEPSEEK_THINKING, DEEPSEEK_THINKING_MODES, 'DEEPSEEK_THINKING');
+  const deepseekReasoningEffort = optionalLowerEnumValue(process.env.DEEPSEEK_REASONING_EFFORT, DEEPSEEK_REASONING_EFFORTS, 'DEEPSEEK_REASONING_EFFORT');
+  if (deepseekThinking === 'enabled' && deepseekReasoningEffort === 'none') {
+    throw new Error('DEEPSEEK_REASONING_EFFORT=none cannot be combined with DEEPSEEK_THINKING=enabled');
+  }
+  if (deepseekThinking === 'disabled' && deepseekReasoningEffort !== undefined) {
+    throw new Error('DEEPSEEK_THINKING=disabled requires DEEPSEEK_REASONING_EFFORT to be unset so reasoning_effort is omitted');
+  }
   return {
     host: process.env.AGENT_HOST ?? '127.0.0.1',
     port,
@@ -166,6 +252,8 @@ function readConfig(dryRun: boolean): AgentConfig {
     pairingCode,
     serveConsole: bool(process.env.AGENT_SERVE_CONSOLE, true),
     iceServers: iceServers(),
+    provider,
+    runtime,
     gemini: {
       apiKey: process.env.GEMINI_API_KEY ?? '',
       model: process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite',
@@ -194,6 +282,21 @@ function readConfig(dryRun: boolean): AgentConfig {
       fullUiaTree: bool(process.env.NATIVE_FULL_UIA_TREE, false),
       baseUrl: geminiBaseUrl(),
     },
+    deepseek: {
+      apiKey: process.env.DEEPSEEK_API_KEY ?? '',
+      // Deliberately no model or thinking default: the user selects both.
+      model: process.env.DEEPSEEK_MODEL?.trim() ?? '',
+      baseUrl: (process.env.DEEPSEEK_BASE_URL?.trim() || 'https://api.deepseek.com').replace(/\/+$/, ''),
+      thinking: deepseekThinking,
+      reasoningEffort: deepseekReasoningEffort,
+      imageDetail: optionalLowerEnumValue(process.env.DEEPSEEK_IMAGE_DETAIL, DEEPSEEK_IMAGE_DETAILS, 'DEEPSEEK_IMAGE_DETAIL'),
+      mediaMode: lowerEnumValue(process.env.DEEPSEEK_MEDIA_MODE, MEDIA_MODES, 'DEEPSEEK_MEDIA_MODE', 'auto'),
+      maxOutputTokens: process.env.DEEPSEEK_MAX_OUTPUT_TOKENS === undefined || !process.env.DEEPSEEK_MAX_OUTPUT_TOKENS.trim()
+        ? undefined
+        : boundedInteger(process.env.DEEPSEEK_MAX_OUTPUT_TOKENS, 512, 1, 393_216, 'DEEPSEEK_MAX_OUTPUT_TOKENS'),
+      elementLimit: boundedInteger(process.env.DEEPSEEK_ELEMENT_LIMIT, 50, 40, 60, 'DEEPSEEK_ELEMENT_LIMIT'),
+      logPrompts: bool(process.env.DEEPSEEK_LOG_PROMPTS, false),
+    },
     deepgram: {
       apiKey: process.env.DEEPGRAM_API_KEY ?? '',
       model: process.env.DEEPGRAM_MODEL ?? 'nova-3',
@@ -216,11 +319,27 @@ function isOfficialVertexBaseUrl(baseUrl: string): boolean {
 
 export function validateLiveConfig(config: AgentConfig): string[] {
   const missing: string[] = [];
-  if (!config.gemini.apiKey && !config.gemini.accessToken) missing.push('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN');
-  if (!config.gemini.model) missing.push('GEMINI_MODEL');
-  const officialVertex = isOfficialVertexBaseUrl(config.gemini.baseUrl);
-  if (officialVertex && !config.gemini.vertexProject) missing.push('GEMINI_VERTEX_PROJECT');
-  if (officialVertex && !config.gemini.accessToken) missing.push('GEMINI_VERTEX_ACCESS_TOKEN (required by the official Vertex endpoint)');
+  if (selectedProvider(config) === 'deepseek') {
+    const deepseek = config.deepseek;
+    if (!deepseek?.apiKey) missing.push('DEEPSEEK_API_KEY');
+    if (!deepseek?.model) missing.push('DEEPSEEK_MODEL');
+    if (!deepseek?.thinking) missing.push('DEEPSEEK_THINKING (enabled or disabled)');
+    if (deepseek?.thinking === 'enabled' && !deepseek.reasoningEffort) {
+      missing.push('DEEPSEEK_REASONING_EFFORT (required when thinking is enabled)');
+    }
+    if (deepseek?.thinking === 'enabled' && deepseek.reasoningEffort === 'none') {
+      missing.push('DEEPSEEK_REASONING_EFFORT (none cannot enable thinking)');
+    }
+    if (deepseek?.thinking === 'disabled' && deepseek.reasoningEffort !== undefined) {
+      missing.push('DEEPSEEK_REASONING_EFFORT (must be unset when thinking is disabled)');
+    }
+  } else {
+    if (!config.gemini.apiKey && !config.gemini.accessToken) missing.push('GEMINI_API_KEY or GEMINI_VERTEX_ACCESS_TOKEN');
+    if (!config.gemini.model) missing.push('GEMINI_MODEL');
+    const officialVertex = isOfficialVertexBaseUrl(config.gemini.baseUrl);
+    if (officialVertex && !config.gemini.vertexProject) missing.push('GEMINI_VERTEX_PROJECT');
+    if (officialVertex && !config.gemini.accessToken) missing.push('GEMINI_VERTEX_ACCESS_TOKEN (required by the official Vertex endpoint)');
+  }
   if (!config.deepgram.apiKey) missing.push('DEEPGRAM_API_KEY');
   if (process.platform !== 'win32') missing.push('Windows host (current platform is not win32)');
   if (!config.windowsAgentPath) missing.push('WINDOWS_AGENT_PATH');

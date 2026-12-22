@@ -82,7 +82,7 @@ export type ClientControlMessage =
   | { type: 'get-state' };
 
 export type HostControlMessage =
-  | { type: 'ready'; dryRun: boolean; native: string; model: string; stt: string }
+  | { type: 'ready'; dryRun: boolean; native: string; model: string; provider?: 'dry-run' | 'gemini' | 'deepseek'; stt: string }
   | { type: 'status'; state: string; detail?: string }
   | { type: 'transcript'; text: string; final: boolean; revision?: number }
   | { type: 'event'; event: unknown }

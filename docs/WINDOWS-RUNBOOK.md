@@ -2,7 +2,9 @@
 
 Use this on **Windows 10 build 17763+ or Windows 11**. The goal is to produce evidence, not to click “pass” regardless of the result.
 
-> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini, Deepgram, and allowlisted native clicks. A real same-model sequential/concurrent CLI and comparator now exist, but **no real paired Windows/provider run or on-device acceptance run has been recorded**. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark, injected drivers, fake-native fixtures, or mocked request tests.
+> **Important:** the current build can be verified through real browser capture, WebRTC, Gemini or explicitly configured DeepSeek, Deepgram, and allowlisted native clicks. DeepSeek currently has mocked adapter coverage only; no live DeepSeek request or provider parity claim has been recorded. A real same-model sequential/concurrent CLI and comparator now exist, but **no real paired Windows/provider run or on-device acceptance run has been recorded**. It supports only allowlisted id-based **click, wait, and screenshot** actions; diagnostic parser support for other operations is not execution permission. If the original requirements include typing, keys, scrolling, coordinate input, or the missing real measurements, those conditions remain **BLOCKED**. Do not substitute the simulated benchmark, injected drivers, fake-native fixtures, or mocked request tests.
+
+**Current working-tree DeepSeek checkpoint (2026-12-18, Linux/mock only):** TypeScript, **50/50 engine/real**, **126/126 agent** (including 11 mocked DeepSeek and 6 provider-selection/guard tests), **8/8 comparator**, **4/4 diagnostics**, **1/1 WebRTC**, the 43-module build, and native Release **0 warnings/errors** passed. No DeepSeek API request, credential access, physical Windows run, live latency, or task-quality acceptance occurred. Record the actual HEAD/status and rerun all applicable checks on the PC; do not treat this working-tree result as published acceptance evidence.
 
 **Performance/diagnostics validation checkpoint (2026-12-21) — validated code revision `8172045743bc1a50e1856fa10542a2a9c87f983d`:** TypeScript and the production build passed (43 modules), with **50/50 engine/real**, **97/97 agent**, **5/5 synthetic comparator**, **2/2 diagnostics-summarizer**, and **1/1 Node WebRTC** tests. The C# Release build passed with **0 warnings/errors** using `/home/user/.cache/dotnet/dotnet`; it has not run on a physical Windows desktop. The code revision is published on `origin/main`, but these remain pre-acceptance Linux/mock results, not Windows acceptance evidence. No physical cache-equivalence/paired snapshot run, 34-element UIA run, real JPEG/provider hash-parity run, verified `mediaIncluded:true` provider run, fresh phased native measurement, performance comparison, or real paired p95 gate run exists. The positive 34-element test is explicitly a fake fixture. CLI help/dry-run refusal evidence from the earlier `9992c8880f0eafeed1ec353557f66be0a053835e` checkpoint was not rerun in this performance pass. A later documentation-only commit may advance HEAD without changing this code evidence; record the actual HEAD/status and rerun everything on Windows before citing any checkout as accepted.
 
@@ -44,7 +46,7 @@ Install:
 - Current Chrome or Edge.
 - .NET 8 SDK.
 - .NET 8 **Windows Desktop Runtime** (`Microsoft.WindowsDesktop.App` 8.x).
-- Provider accounts with billing/credits and locally stored Gemini/Deepgram keys. Never paste keys into chat or commit them.
+- Provider accounts with billing/credits and locally stored Deepgram keys plus either Gemini or your chosen DeepSeek key. Never paste keys into chat or commit them.
 
 Open **normal, non-administrator PowerShell** and run:
 
@@ -304,6 +306,7 @@ AGENT_SERVE_CONSOLE=true
 AGENT_PROXY_TARGET=http://127.0.0.1:8787
 AGENT_PAIRING_CODE=use-at-least-16-random-characters
 AGENT_ICE_SERVERS=[]
+AGENT_MODEL_PROVIDER=gemini
 
 GEMINI_API_KEY=your-local-key
 GEMINI_MODEL=your-available-fast-multimodal-model
@@ -318,10 +321,27 @@ AGENT_ALLOWED_TARGETS=exact-unique-harmless-target-id
 AGENT_REQUIRE_APPROVAL=true
 ```
 
-- `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the Gemini prompt and native executor. Include the exact original UI Automation ID of each control you intend to allow in any app. Compact prompt IDs are mapped back to these identities by the trusted host and are never allowlist entries themselves. Disabled, offscreen, zero-area, unallowlisted, and real structural/noninteractive elements remain excluded; do not assume that allowlisting makes every generic `card` eligible.
+For a **DeepSeek interactive run instead**, change the provider and replace the Gemini entries with your own explicit choices (the placeholders below are intentionally not usable defaults):
+
+```dotenv
+AGENT_MODEL_PROVIDER=deepseek
+DEEPSEEK_API_KEY=your-local-key
+DEEPSEEK_MODEL=your-exact-account-model-id
+DEEPSEEK_THINKING=choose-enabled-or-disabled
+# DEEPSEEK_REASONING_EFFORT=choose-only-when-enabled
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+# Optional: DEEPSEEK_IMAGE_DETAIL=low
+# Optional: DEEPSEEK_MEDIA_MODE=auto
+# Optional: DEEPSEEK_MAX_OUTPUT_TOKENS=
+```
+
+Enabled thinking requires an explicit `low`, `high`, `max`, or documented compatibility effort. If you choose disabled thinking, set `DEEPSEEK_THINKING=disabled` and leave `DEEPSEEK_REASONING_EFFORT` unset; any value, including `none`, is rejected and the request omits `reasoning_effort`. Do not select a model or effort merely because it appears in an example; verify current account/model documentation first.
+
+- `AGENT_ALLOWED_TARGETS` is app-agnostic and shared by the selected provider prompt and native executor. Include the exact original UI Automation ID of each control you intend to allow in any app. Compact prompt IDs are mapped back to these identities by the trusted host and are never allowlist entries themselves. Disabled, offscreen, zero-area, unallowlisted, and real structural/noninteractive elements remain excluded; do not assume that allowlisting makes every generic `card` eligible.
 - Native compact IDs are assigned after native deduplication and before host allowlist filtering/ranking; nonsequential IDs are normal. Gemini 3 structured output constrains click IDs to the exact first fields emitted in that request's target lines. The host also rejects unlisted IDs, duplicates, changed mappings, unsupported operations, and every extra field before engine dispatch. Numeric and string JSON forms work only when they normalize to an exact prompted ID. A legacy snapshot without compact IDs accepts only its exact original-ID fallback. Do not “fix” a rejection by allowlisting `1`/`2`, compact IDs, labels, or coordinates.
 - For Gemini 3, leave `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` unset to use LOW media when an image is attached and the exact-model thinking defaults. The adapter never sends `thinkingBudget` for Gemini 3. For older models, remove `GEMINI_THINKING_BUDGET` if unsupported; an explicit thinking-level override is accepted only for Gemini 3.x. Check current model documentation before overriding an unlisted alias.
 - Exact `gemini-3.5-flash-lite` defaults to 48 output tokens and is capped at 64; other models retain 512. Leave `GEMINI_MAX_OUTPUT_TOKENS` unset/blank to defer to the adapter. `GEMINI_ELEMENT_LIMIT` defaults to 50 and accepts 40–60. Complete UIA with explicit `truncated: false` and unique readable eligible labels stays text-only even with one or two targets; visual intent, missing/truncated/unverified/unlabeled/ambiguous UIA, zero eligible targets, and `need_vision` use the downscaled image when available.
+- For DeepSeek, verify the exact selected model's current thinking/vision/option support before sending real screen data. Final `content` alone is parsed for commands; `reasoning_content` is separate telemetry and never executable. Save provider status, usage, reasoning-token presence/absence, final-content timing, media route/hash, and any HTTP/rate-limit error. The adapter does not retry those HTTP errors. New action/export rows identify the provider; summarize DeepSeek separately from Gemini (`deepseekText`/`deepseekVision`) and resolve any mixed/unknown-cohort refusal before analysis. Mocked request tests do not prove live acceptance.
 - Standard Vertex uses `GEMINI_VERTEX_PROJECT`, `GEMINI_VERTEX_LOCATION`, and `GEMINI_VERTEX_ACCESS_TOKEN`, with global, US/EU `.rep.`, or standard `REGION-aiplatform.googleapis.com` hosts. Priority PayGo is opt-in and official-Vertex-only. Mocked URL/header tests do not prove credentials, model/region support, or Priority capacity.
 - LOW media and MINIMAL/LOW thinking are latency/quality trade-offs, not guaranteed improvements. If target selection or task success regresses, raise `GEMINI_MEDIA_RESOLUTION` and/or `GEMINI_THINKING_LEVEL` and rerun the same workload.
 - Use `win-arm64` in the helper path on ARM64.
@@ -461,7 +481,7 @@ Current-helper `ackSentAt` equals `responseSentAt` immediately before response s
 
 ## 8A. Execute the real paired Calculator CLI
 
-This procedure sends **real provider requests and real native input**. Use a dedicated harmless Calculator desktop, build the current C# helper first, and record the exact HEAD/status. Use published benchmark-hardening code revision `436828ce65afef9bc634fe2e96d2ac24a2dd9bfe` or a later checkout containing it for the new cohort/coverage behavior. The older performance/diagnostics code was validated at `8172045743bc1a50e1856fa10542a2a9c87f983d`; if the checkout is newer, including for documentation-only changes, rerun the applicable checks and record that actual HEAD rather than reusing the Linux result. Set `AGENT_DRY_RUN=false` explicitly; unset/true dry-run settings are refused. The loader still enforces the live pairing-code guard. Use exactly `gemini-3.5-flash-lite`, the published helper path, live provider credentials, and exact original UIA allowlist identities.
+This procedure sends **real provider requests and real native input**. Use a dedicated harmless Calculator desktop, build the current C# helper first, and record the exact HEAD/status. Use published benchmark-hardening code revision `436828ce65afef9bc634fe2e96d2ac24a2dd9bfe` or a later checkout containing it for the new cohort/coverage behavior. The older performance/diagnostics code was validated at `8172045743bc1a50e1856fa10542a2a9c87f983d`; if the checkout is newer, including for documentation-only changes, rerun the applicable checks and record that actual HEAD rather than reusing the Linux result. Set `AGENT_DRY_RUN=false` explicitly; unset/true dry-run settings are refused. The loader still enforces the live pairing-code guard. Use exactly `gemini-3.5-flash-lite`, the published helper path, live Gemini credentials, and exact original UIA allowlist identities. This CLI is Gemini-locked: `AGENT_MODEL_PROVIDER=deepseek` is refused rather than silently producing mislabeled DeepSeek evidence. Interactive DeepSeek acceptance uses section 6/7 separately and has no paired benchmark parity claim.
 
 For `--full-uia`, supply exactly **34 unique allowlisted eligible targets**. The runner refuses missing/unverified/truncated snapshots, a non-Calculator foreground title, partial UIA, or a target-count mismatch. The fake 34-element fixture is not a substitute. Automated input additionally requires `AGENT_REQUIRE_APPROVAL=false` and the explicit `--allow-unattended-input` flag; keep approval enabled unless you accept that controlled-demo risk.
 

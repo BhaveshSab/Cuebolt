@@ -48,11 +48,23 @@ const nativeTimingFields = [
   'nativeHostWriteMs', 'nativeHelperDispatchMs', 'nativeRequestDeliveryMs', 'nativeResponseResidualMs',
 ];
 
+function diagnosticProvider(timing) {
+  // Provider-less artifacts predate selectable providers and are legacy Gemini.
+  return timing.provider === undefined ? 'gemini' : timing.provider;
+}
+
 function diagnosticRoute(timing) {
   const route = typeof timing.route === 'string' ? timing.route.toLowerCase() : '';
   if (route === 'fast-path') return 'fastPath';
-  if (route === 'text' || route === 'uia-text') return 'geminiText';
-  if (route === 'vision') return 'geminiVision';
+  const provider = diagnosticProvider(timing);
+  if (route === 'text' || route === 'uia-text') {
+    if (provider === 'gemini') return 'geminiText';
+    if (provider === 'deepseek') return 'deepseekText';
+  }
+  if (route === 'vision') {
+    if (provider === 'gemini') return 'geminiVision';
+    if (provider === 'deepseek') return 'deepseekVision';
+  }
   return 'unknown';
 }
 
@@ -67,9 +79,10 @@ function summarizeNativePhases(timings) {
 }
 
 function summarizeActionRoutes(timings) {
-  const groups = { fastPath: [], geminiText: [], geminiVision: [], unknown: [] };
+  const emptyGroups = () => ({ fastPath: [], geminiText: [], geminiVision: [], deepseekText: [], deepseekVision: [], unknown: [] });
+  const groups = emptyGroups();
   for (const timing of timings) groups[diagnosticRoute(timing)].push(timing.final);
-  const latestGroups = { fastPath: [], geminiText: [], geminiVision: [], unknown: [] };
+  const latestGroups = emptyGroups();
   for (const timing of timings) {
     if (Number.isFinite(timing.latest) && timing.latest >= 0) {
       latestGroups[diagnosticRoute(timing)].push(timing.latest);
@@ -95,6 +108,15 @@ const timings = new Map();
 let dryRunFilesSkipped = 0;
 let invalidTimingCount = 0;
 const invalidJsonFiles = [];
+const providerCohorts = new Set();
+let providerCohort;
+
+function assertProvider(provider, name) {
+  if (provider !== 'gemini' && provider !== 'deepseek') {
+    throw new Error(`${name} has unsupported/missing live provider metadata: ${String(provider)}. Refusing to mislabel or pool the cohort.`);
+  }
+  return provider;
+}
 
 for (const name of entries) {
   const text = await readFile(resolve(directory, name), 'utf8');
@@ -115,6 +137,15 @@ for (const name of entries) {
   }
   const metrics = payload.snapshot?.metrics ?? {};
   const actionTimings = Array.isArray(metrics.actionTimings) ? metrics.actionTimings : [];
+  let fileProvider;
+  for (const candidate of [payload.host?.provider, payload.snapshot?.provider, metrics.provider]) {
+    if (candidate === undefined) continue;
+    const provider = assertProvider(candidate, name);
+    if (fileProvider && fileProvider !== provider) {
+      throw new Error(`${name} contains conflicting provider metadata (${fileProvider} versus ${provider}); refusing to pool it.`);
+    }
+    fileProvider = provider;
+  }
   const transport = Array.isArray(metrics.frameTransportMs)
     ? metrics.frameTransportMs.filter((value) => Number.isFinite(value) && value >= 0)
     : [];
@@ -131,6 +162,14 @@ for (const name of entries) {
       ? rawLatest
       : null;
     if (rawLatest !== undefined && latest === null) invalidTimingCount += 1;
+    const actionProvider = timing.provider === undefined ? fileProvider : assertProvider(timing.provider, name);
+    if (actionProvider !== undefined) {
+      assertProvider(actionProvider, name);
+      if (fileProvider && fileProvider !== actionProvider) {
+        throw new Error(`${name} mixes ${fileProvider} metadata with ${actionProvider} action evidence; refusing to pool it.`);
+      }
+      fileProvider = actionProvider;
+    }
     fileClicks += 1;
     const key = `${timing.commandId ?? ''}:${timing.intentAt ?? ''}:${timing.actionAt ?? ''}`;
     if (!timings.has(key)) {
@@ -138,6 +177,7 @@ for (const name of entries) {
         final: value,
         latest,
         route: typeof timing.route === 'string' ? timing.route : '',
+        provider: actionProvider,
       };
       for (const field of nativeTimingFields) {
         if (Number.isFinite(timing[field]) && timing[field] >= 0) sampled[field] = timing[field];
@@ -145,10 +185,18 @@ for (const name of entries) {
       timings.set(key, sampled);
     }
   }
+  // No provider anywhere in an old artifact means its historical Gemini cohort.
+  fileProvider ??= 'gemini';
+  if (providerCohort && providerCohort !== fileProvider) {
+    throw new Error(`Mixed provider evidence (${providerCohort} and ${fileProvider}) in ${directory}; summarize each provider separately.`);
+  }
+  providerCohort = fileProvider;
+  providerCohorts.add(fileProvider);
   perFile.push({
     file: name,
     exportedAt: payload.exportedAt,
     mode: payload.mode,
+    provider: fileProvider,
     successfulClicks: fileClicks,
     frameTransport: { ...summarize(transport), note: 'Per-file only; cumulative samples are not pooled across exports' },
     engineStats: metrics.engine?.stats ?? null,
@@ -171,30 +219,36 @@ const result = {
   kind: 'cuebolt-diagnostics-summary-v1',
   generatedAt: new Date().toISOString(),
   sourceDirectory: directory,
+  provider: providerCohort,
+  providerCohorts: [...providerCohorts],
   filesAnalyzed: perFile.length,
   dryRunFilesSkipped,
   invalidTimingCount,
   invalidJsonFiles,
   percentileMethod: 'nearest-rank: sorted[ceil(p/100*N)-1]',
   acceptanceGate: {
-    target: 'Gemini text and vision each require finalIntentToAction p95 < 1000 ms; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass.',
+    provider: providerCohort,
+    target: `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text and vision each require finalIntentToAction p95 < 1000 ms; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass.`,
     fastPathUnder80Ms: targetBelow(routeSummary.fastPath.finalIntentToAction, 80),
     geminiText: targetUnder1000Ms(routeSummary.geminiText.finalIntentToAction),
     geminiVision: targetUnder1000Ms(routeSummary.geminiVision.finalIntentToAction),
+    deepseekText: targetUnder1000Ms(routeSummary.deepseekText.finalIntentToAction),
+    deepseekVision: targetUnder1000Ms(routeSummary.deepseekVision.finalIntentToAction),
   },
   unclassifiedClickCount: routeSummary.unknown.finalIntentToAction.count,
   concurrentSuccessfulClicksByRoute: routeSummary,
   concurrentSuccessfulClicksAllRoutesSecondary: {
     finalIntentToAction: { ...finalSummary, targetUnder1000Ms: targetUnder1000Ms(finalSummary) },
     latestStimulusToAction: summarize(latestValues),
-    note: 'Secondary context only. Fast-path samples can mask Gemini p95; use concurrentSuccessfulClicksByRoute for the gate.',
+    note: `Secondary context only. Fast-path samples can mask ${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} p95; use concurrentSuccessfulClicksByRoute for the gate.`,
   },
   nativePhaseAttribution: summarizeNativePhases(uniqueTimings),
   perFile,
   notes: [
     'Only ok=true click executor acknowledgements are aggregated; rejected/failed actions are not latent successes.',
-    'Routes are reported independently: fastPath, geminiText (text and legacy uia-text), geminiVision, and unknown. Missing route is unknown, never assumed fast or text.',
-    'Gemini text and vision have independent p95 < 1000 ms gates; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass. The pooled total is secondary context only.',
+    'Routes are reported independently: fastPath, geminiText/geminiVision, deepseekText/deepseekVision, and unknown. Text includes legacy uia-text. Missing route is unknown, never assumed fast or text.',
+    `${providerCohort === 'deepseek' ? 'DeepSeek' : 'Gemini'} text and vision have independent p95 < 1000 ms gates; fast path has a separate p95 < 80 ms gate. Null means no samples/unknown, never a pass. The pooled total is secondary context only.`,
+    'Provider metadata is mandatory for new exports. Provider-less legacy artifacts are treated as Gemini; explicit mixed/unknown provider cohorts are refused rather than pooled or relabeled.',
     'Resolve unclassifiedClickCount before acceptance; missing or unrecognized route metadata is never reassigned to a faster route.',
     'Action timings are deduplicated by commandId + intentAt + actionAt across repeated exports.',
     'Frame transport samples are reported per file because cumulative exports cannot be pooled without double-counting.',

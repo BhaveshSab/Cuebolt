@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { mkdir, open } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { benchmarkDryRunRequested, loadBenchmarkConfig } from '../agent/config';
+import { benchmarkDryRunRequested, loadBenchmarkConfig, selectedProvider } from '../agent/config';
 import {
   CALCULATOR_INSTRUCTION,
   CALCULATOR_SINGLE_STEP_INSTRUCTION,
@@ -207,9 +207,12 @@ async function main(): Promise<void> {
   if (benchmarkDryRunRequested()) {
     throw new Error('Real benchmark configuration must explicitly set AGENT_DRY_RUN=false; refusing a dry-run measurement');
   }
-  if (process.platform !== 'win32') throw new Error('The real benchmark requires Windows and the published Cuebolt.WindowsAgent.exe; no virtual fallback is available');
   const config = loadBenchmarkConfig();
   if (config.dryRun) throw new Error('Real benchmark configuration must be live; refusing a dry-run measurement');
+  if (selectedProvider(config) !== 'gemini') {
+    throw new Error('The standalone real benchmark is Gemini-locked; interactive DeepSeek selection must not be relabeled as benchmark evidence');
+  }
+  if (process.platform !== 'win32') throw new Error('The real benchmark requires Windows and the published Cuebolt.WindowsAgent.exe; no virtual fallback is available');
   if (cli.options.multiStep === false && config.gemini.multiStep === true) {
     throw new Error('Single-step runs require GEMINI_MULTI_STEP=false; refusing to mix provider prompt modes');
   }

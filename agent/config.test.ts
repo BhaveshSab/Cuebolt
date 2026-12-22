@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { benchmarkDryRunRequested, loadBenchmarkConfig, loadConfig } from './config';
+import { benchmarkDryRunRequested, loadBenchmarkConfig, loadConfig, validateLiveConfig } from './config';
 
 const ENV_KEYS = [
   'AGENT_DRY_RUN', 'AGENT_PAIRING_CODE', 'AGENT_PORT', 'AGENT_ALLOWED_TARGETS',
   'GEMINI_MODEL', 'GEMINI_MAX_OUTPUT_TOKENS', 'GEMINI_ELEMENT_LIMIT',
   'GEMINI_BASE_URL', 'GEMINI_REGION', 'GEMINI_VERTEX_PROJECT', 'GEMINI_VERTEX_LOCATION',
+  'AGENT_MODEL_PROVIDER', 'AGENT_MULTI_STEP', 'AGENT_MIN_INFERENCE_INTERVAL_MS',
+  'DEEPSEEK_API_KEY', 'DEEPSEEK_MODEL', 'DEEPSEEK_BASE_URL', 'DEEPSEEK_THINKING',
+  'DEEPSEEK_REASONING_EFFORT', 'DEEPSEEK_IMAGE_DETAIL', 'DEEPSEEK_MEDIA_MODE',
+  'DEEPSEEK_MAX_OUTPUT_TOKENS', 'DEEPSEEK_ELEMENT_LIMIT', 'DEEPSEEK_LOG_PROMPTS',
+  'NATIVE_POLL_INTERVAL_MS', 'NATIVE_FULL_UIA_TREE',
   'DEEPGRAM_ENDPOINTING_MS', 'DEEPGRAM_UTTERANCE_END_MS',
 ] as const;
 
@@ -119,5 +124,66 @@ test('Gemini output-token and element-limit config reject out-of-range values', 
       process.env.GEMINI_ELEMENT_LIMIT = value;
       assert.throws(() => loadConfig(), /GEMINI_ELEMENT_LIMIT must be an integer from 40 to 60/);
     }
+  });
+});
+
+test('DeepSeek model and thinking have no implicit live defaults', () => {
+  isolatedEnv(() => {
+    const config = loadConfig();
+    assert.equal(config.provider, 'gemini');
+    assert.equal(config.deepseek?.model, '');
+    assert.equal(config.deepseek?.thinking, undefined);
+    assert.equal(config.deepseek?.reasoningEffort, undefined);
+    process.env.AGENT_MODEL_PROVIDER = 'deepseek';
+    const missing = validateLiveConfig(loadConfig());
+    assert.ok(missing.includes('DEEPSEEK_API_KEY'));
+    assert.ok(missing.includes('DEEPSEEK_MODEL'));
+    assert.ok(missing.includes('DEEPSEEK_THINKING (enabled or disabled)'));
+    assert.equal(missing.some((value) => value.startsWith('GEMINI_')), false);
+  });
+});
+
+test('DeepSeek explicit settings and shared runtime settings round-trip', () => {
+  isolatedEnv(() => {
+    process.env.AGENT_MODEL_PROVIDER = 'deepseek';
+    process.env.DEEPSEEK_API_KEY = 'secret';
+    process.env.DEEPSEEK_MODEL = 'deepseek-user-choice';
+    process.env.DEEPSEEK_THINKING = 'enabled';
+    process.env.DEEPSEEK_REASONING_EFFORT = 'max';
+    process.env.DEEPSEEK_IMAGE_DETAIL = 'low';
+    process.env.DEEPSEEK_MAX_OUTPUT_TOKENS = '256';
+    process.env.AGENT_MULTI_STEP = 'true';
+    process.env.AGENT_MIN_INFERENCE_INTERVAL_MS = '125';
+    const config = loadConfig();
+    assert.equal(config.provider, 'deepseek');
+    assert.equal(config.deepseek?.model, 'deepseek-user-choice');
+    assert.equal(config.deepseek?.thinking, 'enabled');
+    assert.equal(config.deepseek?.reasoningEffort, 'max');
+    assert.equal(config.deepseek?.imageDetail, 'low');
+    assert.equal(config.deepseek?.maxOutputTokens, 256);
+    assert.deepEqual(config.runtime, {
+      multiStep: true,
+      minInferenceIntervalMs: 125,
+      nativePollIntervalMs: 500,
+      fullUiaTree: false,
+    });
+    assert.equal(validateLiveConfig(config).some((value) => value.startsWith('DEEPSEEK_')), false);
+  });
+});
+
+test('DeepSeek thinking/effort combinations fail closed', () => {
+  isolatedEnv(() => {
+    process.env.DEEPSEEK_THINKING = 'enabled';
+    process.env.DEEPSEEK_REASONING_EFFORT = 'none';
+    assert.throws(() => loadConfig(), /cannot be combined/);
+    process.env.DEEPSEEK_THINKING = 'disabled';
+    process.env.DEEPSEEK_REASONING_EFFORT = 'high';
+    assert.throws(() => loadConfig(), /disabled requires/);
+    process.env.DEEPSEEK_REASONING_EFFORT = 'none';
+    assert.throws(() => loadConfig(), /disabled requires.*unset/);
+    delete process.env.DEEPSEEK_REASONING_EFFORT;
+    assert.equal(loadConfig().deepseek?.reasoningEffort, undefined);
+    process.env.AGENT_MODEL_PROVIDER = 'other';
+    assert.throws(() => loadConfig(), /AGENT_MODEL_PROVIDER/);
   });
 });

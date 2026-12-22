@@ -3,11 +3,23 @@ import { CueboltEngine, commandStaleReason } from '../src/engine/CueboltEngine';
 import type { ActionRoute, Command, EngineEvent, ModelAdapter, ScreenFrame } from '../src/engine/types';
 import type { FramePacket, HostControlMessage } from '../src/shared/realProtocol';
 import type { AgentConfig } from './config';
-import { validateLiveConfig } from './config';
+import {
+  providerRuntimeSettings,
+  selectedModel,
+  selectedProvider,
+  validateLiveConfig,
+} from './config';
 import { DeepgramStt } from './DeepgramStt';
 import { DryRunModel } from './DryRunModel';
 import { DryRunExecutor, WindowsNativeExecutor, type NativeSnapshot, type NativeSnapshotProvider } from './Executors';
-import { accumulateGeminiUsage, GeminiModelAdapter, type GeminiRequestTiming, type GeminiUsage } from './GeminiModelAdapter';
+import { GeminiModelAdapter } from './GeminiModelAdapter';
+import { DeepSeekModelAdapter } from './DeepSeekModelAdapter';
+import {
+  accumulateProviderUsage,
+  type ModelProvider,
+  type ProviderRequestTiming,
+  type ProviderUsage,
+} from './ProviderTelemetry';
 import {
   commandTimingKey,
   markCommandExecutorAck,
@@ -36,6 +48,7 @@ export interface ActionTiming {
   route?: ActionRoute;
   requestId?: string;
   origin?: 'local' | 'model';
+  provider?: 'dry-run' | ModelProvider;
   detail: string;
   streamId?: string;
   commandIndex?: number;
@@ -101,8 +114,9 @@ interface RuntimeMetrics {
   audioPacketsDroppedByReason: AudioDropCounts;
   frameTransportMs: number[];
   actionTimings: ActionTiming[];
-  usage: GeminiUsage;
-  providerRequests: GeminiRequestTiming[];
+  usage: ProviderUsage;
+  providerRequests: ProviderRequestTiming[];
+  provider: 'dry-run' | ModelProvider;
   /** Trusted per-command timing records, keyed by request/stream + ordinal. */
   commandTimings: CommandTiming[];
   routes: LocalRouteDiagnostic[];
@@ -176,6 +190,7 @@ export class AgentRuntime {
       const missing = validateLiveConfig(this.config);
       if (missing.length) throw new Error(`Live mode is not configured: ${missing.join(', ')}`);
     }
+    const runtimeSettings = providerRuntimeSettings(this.config);
 
     this.metrics = this.freshMetrics();
     this.commandTimingLedger.clear();
@@ -200,30 +215,56 @@ export class AgentRuntime {
       this.model = model;
       this.executor = new DryRunExecutor((command, ok, detail) => this.recordAction(command, ok, detail));
     } else {
-      model = new GeminiModelAdapter({
-        apiKey: this.config.gemini.apiKey,
-        model: this.config.gemini.model,
-        baseUrl: this.config.gemini.baseUrl,
-        cachedContent: this.config.gemini.cachedContent,
-        thinkingBudget: this.config.gemini.thinkingBudget,
-        thinkingLevel: this.config.gemini.thinkingLevel,
-        mediaResolution: this.config.gemini.mediaResolution,
-        mediaMode: this.config.gemini.mediaMode,
-        maxOutputTokens: this.config.gemini.maxOutputTokens,
-        elementLimit: this.config.gemini.elementLimit,
-        transport: this.config.gemini.transport,
-        priorityPayGo: this.config.gemini.priorityPayGo,
-        priorityOnly: this.config.gemini.priorityOnly,
-        accessToken: this.config.gemini.accessToken,
-        vertexProject: this.config.gemini.vertexProject,
-        vertexLocation: this.config.gemini.vertexLocation,
-        logPrompts: this.config.gemini.logPrompts,
-        allowedTargets: this.config.allowedTargets,
-        multiStep: this.config.gemini.multiStep === true,
-        retryBackoffMs: this.config.gemini.retryBackoffMs,
-        onUsage: (usage) => this.recordUsage(generation, usage),
-        onTiming: (timing) => this.recordProviderTiming(generation, timing),
-      });
+      const provider = selectedProvider(this.config);
+      const onUsage = (usage: ProviderUsage) => this.recordUsage(generation, usage);
+      const onTiming = (timing: ProviderRequestTiming) => this.recordProviderTiming(generation, timing);
+      if (provider === 'deepseek') {
+        const settings = this.config.deepseek;
+        if (!settings) throw new Error('DeepSeek provider settings are missing');
+        model = new DeepSeekModelAdapter({
+          apiKey: settings.apiKey,
+          model: settings.model,
+          baseUrl: settings.baseUrl,
+          thinking: settings.thinking,
+          reasoningEffort: settings.reasoningEffort,
+          imageDetail: settings.imageDetail,
+          mediaMode: settings.mediaMode,
+          maxOutputTokens: settings.maxOutputTokens,
+          elementLimit: settings.elementLimit,
+          logPrompts: settings.logPrompts,
+          allowedTargets: this.config.allowedTargets,
+          multiStep: runtimeSettings.multiStep,
+          onUsage,
+          onTiming,
+        });
+      } else if (provider === 'gemini') {
+        model = new GeminiModelAdapter({
+          apiKey: this.config.gemini.apiKey,
+          model: this.config.gemini.model,
+          baseUrl: this.config.gemini.baseUrl,
+          cachedContent: this.config.gemini.cachedContent,
+          thinkingBudget: this.config.gemini.thinkingBudget,
+          thinkingLevel: this.config.gemini.thinkingLevel,
+          mediaResolution: this.config.gemini.mediaResolution,
+          mediaMode: this.config.gemini.mediaMode,
+          maxOutputTokens: this.config.gemini.maxOutputTokens,
+          elementLimit: this.config.gemini.elementLimit,
+          transport: this.config.gemini.transport,
+          priorityPayGo: this.config.gemini.priorityPayGo,
+          priorityOnly: this.config.gemini.priorityOnly,
+          accessToken: this.config.gemini.accessToken,
+          vertexProject: this.config.gemini.vertexProject,
+          vertexLocation: this.config.gemini.vertexLocation,
+          logPrompts: this.config.gemini.logPrompts,
+          allowedTargets: this.config.allowedTargets,
+          multiStep: runtimeSettings.multiStep,
+          retryBackoffMs: this.config.gemini.retryBackoffMs,
+          onUsage,
+          onTiming,
+        });
+      } else {
+        throw new Error(`Unsupported model provider: ${String(provider)}`);
+      }
       this.model = model;
       localRouter = new LocalCommandRouter({
         allowedTargets: this.config.allowedTargets,
@@ -254,7 +295,7 @@ export class AgentRuntime {
           this.assertCommandCurrent(command);
         },
         {
-          fullUiaTree: this.config.gemini.fullUiaTree === true,
+          fullUiaTree: runtimeSettings.fullUiaTree,
           onNativeInputSettled: () => this.scheduleNativePoll(generation, true),
         },
       );
@@ -304,9 +345,9 @@ export class AgentRuntime {
       localRouter,
       executor: this.executor,
       now: () => Date.now(),
-      minInferenceIntervalMs: this.config.gemini.minInferenceIntervalMs ?? 500,
-      streamedMultiStep: this.config.gemini.multiStep === true,
-      captureAfterAction: !this.config.dryRun && this.config.gemini.multiStep === true
+      minInferenceIntervalMs: runtimeSettings.minInferenceIntervalMs,
+      streamedMultiStep: runtimeSettings.multiStep,
+      captureAfterAction: !this.config.dryRun && runtimeSettings.multiStep
         ? (command) => this.capturePostActionFrame(generation)
         : undefined,
       onCommandTiming: (command, phase) => {
@@ -339,7 +380,8 @@ export class AgentRuntime {
       type: 'ready',
       dryRun: this.config.dryRun,
       native: this.nativeState,
-      model: this.config.dryRun ? 'loopback' : this.config.gemini.model,
+      model: this.config.dryRun ? 'loopback' : selectedModel(this.config),
+      provider: this.config.dryRun ? 'dry-run' : selectedProvider(this.config),
       stt: this.config.dryRun ? 'typed-input-only' : this.config.deepgram.model,
     });
   }
@@ -540,7 +582,7 @@ export class AgentRuntime {
     if (this.config.dryRun || !this.running || generation !== this.lifecycleGeneration ||
         this.nativeCaptureBlocked || this.nativePostActionSnapshots > 0) return;
     this.clearNativePollTimer();
-    const interval = this.config.gemini.nativePollIntervalMs ?? 500;
+    const interval = providerRuntimeSettings(this.config).nativePollIntervalMs;
     this.nativePoll = setTimeout(() => {
       this.nativePoll = null;
       void this.refreshNativeSnapshot(generation).finally(() => {
@@ -689,9 +731,9 @@ export class AgentRuntime {
     });
   }
 
-  private recordUsage(generation: number, usage: GeminiUsage): void {
+  private recordUsage(generation: number, usage: ProviderUsage): void {
     if (generation !== this.lifecycleGeneration) return;
-    accumulateGeminiUsage(this.metrics.usage, usage);
+    accumulateProviderUsage(this.metrics.usage, usage);
   }
 
   private rememberCommandTiming(timing: CommandTiming): void {
@@ -773,7 +815,7 @@ export class AgentRuntime {
     if (command.timing) this.rememberCommandTiming({ ...command.timing });
   }
 
-  private recordProviderTiming(generation: number, timing: GeminiRequestTiming): void {
+  private recordProviderTiming(generation: number, timing: ProviderRequestTiming): void {
     if (generation !== this.lifecycleGeneration) return;
     for (const commandTiming of timing.commandTimings ?? []) this.rememberCommandTiming(commandTiming);
     const index = this.metrics.providerRequests.findIndex((request) => request.requestId === timing.requestId);
@@ -782,8 +824,9 @@ export class AgentRuntime {
     const terminalStatus = previous && ['completed', 'error', 'aborted'].includes(previous.finalStatus)
       ? previous.finalStatus
       : undefined;
-    const copy: GeminiRequestTiming = {
+    const copy: ProviderRequestTiming = {
       ...merged,
+      runtimeProvider: this.metrics.provider,
       primaryAttempts: merged.attempts?.length ?? merged.primaryAttempts ?? 0,
       fallbackUsed: merged.fallbackUsed === true,
       fallbackModel: merged.fallbackModel ?? null,
@@ -838,6 +881,7 @@ export class AgentRuntime {
       route: command.route,
       requestId: command.requestId,
       origin: command.origin,
+      provider: this.metrics.provider,
       detail: detail.slice(0, 500),
       streamId: commandTiming?.streamId,
       commandIndex: commandTiming?.commandIndex,
@@ -900,6 +944,7 @@ export class AgentRuntime {
       commandTimings: [],
       routes: [],
       mode: this.config.dryRun ? 'dry-run' : 'live',
+      provider: this.config.dryRun ? 'dry-run' : selectedProvider(this.config),
     };
   }
 }

@@ -8,6 +8,7 @@ interface ActionTimingView {
   type: string;
   ok: boolean;
   route?: string;
+  provider?: 'dry-run' | 'gemini' | 'deepseek';
   finalIntentToActionMs?: number;
 }
 
@@ -26,6 +27,7 @@ interface HostHealth {
   running: boolean;
   native: string;
   model: string;
+  provider?: 'dry-run' | 'gemini' | 'deepseek';
   stt: string;
   requireApproval: boolean;
   missingLiveConfig: string[];
@@ -201,17 +203,29 @@ export function RealAgentPanel() {
   const engineStats = snapshot.metrics?.engine?.stats as EngineStatsView | undefined;
   const actionTimings = (snapshot.metrics?.actionTimings ?? []) as ActionTimingView[];
   const successfulClicks = actionTimings.filter((timing) => timing.ok && timing.type === 'click');
+  const selectedProvider = host?.provider ?? snapshot.provider;
+  // Missing provider metadata is legacy Gemini evidence; new runtime rows are explicit.
+  const actionProvider = (timing: ActionTimingView) => timing.provider ?? 'gemini';
+  const providerLabel = (provider: string) => provider === 'deepseek' ? 'DeepSeek' : provider === 'gemini' ? 'Gemini' : provider === 'dry-run' ? 'Loopback' : 'Selected provider';
+  const visibleProviders = (['gemini', 'deepseek'] as const).filter((provider) =>
+    provider === selectedProvider || successfulClicks.some((timing) => actionProvider(timing) === provider));
   const clickP95ByRoute = [
     { label: 'Fast path', values: successfulClicks.filter((timing) => timing.route === 'fast-path') },
-    { label: 'Gemini text', values: successfulClicks.filter((timing) => timing.route === 'text' || timing.route === 'uia-text') },
-    { label: 'Gemini vision', values: successfulClicks.filter((timing) => timing.route === 'vision') },
+    ...visibleProviders.flatMap((provider) => [
+      { label: `${providerLabel(provider)} text`, values: successfulClicks.filter((timing) => actionProvider(timing) === provider && (timing.route === 'text' || timing.route === 'uia-text')) },
+      { label: `${providerLabel(provider)} vision`, values: successfulClicks.filter((timing) => actionProvider(timing) === provider && timing.route === 'vision') },
+    ]),
   ].map((route) => ({
     ...route,
     p95: percentile(route.values
       .map((timing) => timing.finalIntentToActionMs)
       .filter((value): value is number => value !== undefined && Number.isFinite(value) && value >= 0), 95),
   }));
-  const unclassifiedClicks = successfulClicks.filter((timing) => !['fast-path', 'text', 'uia-text', 'vision'].includes(timing.route ?? '')).length;
+  const unclassifiedClicks = successfulClicks.filter((timing) => {
+    if (timing.route === 'fast-path') return false;
+    if (!['text', 'uia-text', 'vision'].includes(timing.route ?? '')) return true;
+    return !['gemini', 'deepseek'].includes(actionProvider(timing));
+  }).length;
   const frameTransportP95 = percentile((snapshot.metrics?.frameTransportMs ?? []) as number[], 95);
   const frameEncodeP95 = percentile(snapshot.capture.frameEncodeMs, 95);
   const targetTitle = snapshot.metrics?.engine?.frame?.scene?.title as string | undefined;
@@ -219,7 +233,7 @@ export function RealAgentPanel() {
 
   return (
     <div className="real-view">
-      <div className="section-intro real-intro"><div><span className="eyebrow">REAL ADAPTER / WINDOWS + WEBRTC</span><h1>From simulation<br /><em>to signal.</em></h1></div><p>Browser capture, a trusted local host, Gemini planning, Deepgram speech, and a fenced Windows executor. Provider keys never enter the browser.</p></div>
+      <div className="section-intro real-intro"><div><span className="eyebrow">REAL ADAPTER / WINDOWS + WEBRTC</span><h1>From simulation<br /><em>to signal.</em></h1></div><p>Browser capture, a trusted local host, {providerLabel(selectedProvider)} planning, Deepgram speech, and a fenced Windows executor. Provider keys never enter the browser.</p></div>
 
       <div className={`real-mode-banner ${dryRun || snapshot.native !== 'ready' ? 'dry' : 'live'} ${snapshot.status === 'error' ? 'error' : ''}`}>
         <Icon name={dryRun ? 'shield' : 'bolt'} size={22} />
@@ -239,7 +253,7 @@ export function RealAgentPanel() {
             {!connected ? <><button className="button secondary" onClick={() => void connect(false)} disabled={busy || hostOffline}><Icon name="bolt" size={15} />Connect dry-run</button><button className="button primary" onClick={() => void connect(true)} disabled={busy || hostOffline}><Icon name="eye" size={15} />Share screen + mic</button></> : <button className="button warning-button" onClick={() => void disconnect()} disabled={busy}><Icon name="close" size={15} />Disconnect & stop capture</button>}
           </div>
           {busy && <div className="real-busy"><span className="loader" />{snapshot.detail}</div>}
-          <div className="real-endpoint"><span>SIGNALING</span><code>/agent/ws</code><span>FRAMES</span><code>JPEG / unordered</code><span>AUDIO</span><code>PCM16 · 16 kHz</code></div>
+          <div className="real-endpoint"><span>SIGNALING</span><code>/agent/ws</code><span>FRAMES</span><code>JPEG / unordered</code><span>AUDIO</span><code>PCM16 · 16 kHz</code><span>PROVIDER</span><code>{selectedProvider}</code><span>MODEL</span><code>{host?.model ?? snapshot.model}</code></div>
           {host && !host.dryRun && host.missingLiveConfig.length > 0 && <div className="real-missing"><strong>Live configuration incomplete</strong><ul>{host.missingLiveConfig.map((item) => <li key={item}>{item}</li>)}</ul></div>}
           <div className="real-security-note"><Icon name="shield" size={17} /><p><strong>Safe by default.</strong> Live mode refuses weak pairing, missing provider/helper configuration, an empty allowlist, and missing real capture. Approval is enabled by default; spatial input also waits for a stable target snapshot.</p></div>
         </section>

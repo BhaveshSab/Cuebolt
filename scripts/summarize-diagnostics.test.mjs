@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -19,6 +19,19 @@ function payload(actionTimings) {
   return {
     kind: 'cuebolt-diagnostics-v1', mode: 'live', exportedAt: new Date().toISOString(),
     snapshot: { metrics: { actionTimings } },
+  };
+}
+
+function providerPayload(provider, actionTimings) {
+  const base = payload(actionTimings.map((timing) => ({ ...timing, provider })));
+  return {
+    ...base,
+    host: { provider },
+    snapshot: {
+      ...base.snapshot,
+      provider,
+      metrics: { ...base.snapshot.metrics, provider },
+    },
   };
 }
 
@@ -91,4 +104,41 @@ test('diagnostics summary preserves native phase coverage, percentiles, and expo
   assert.ok(result.notes.some((note) => note.includes('excludes idle time before host submission')));
   assert.ok(result.notes.some((note) => note.includes('not proof of flush or host receipt')));
   assert.deepEqual(JSON.parse(readFileSync(out, 'utf8')), result);
+});
+
+test('diagnostics summary keeps explicit DeepSeek routes and gates separate from Gemini', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-deepseek-summary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const timings = [
+    { ...action('deepseek-text', 1000, 900), route: 'text' },
+    { ...action('deepseek-vision', 2000, 1200), route: 'vision' },
+    { ...action('deepseek-fast', 3000, 50), route: 'fast-path' },
+  ];
+  writeFileSync(join(directory, 'deepseek.json'), JSON.stringify(providerPayload('deepseek', timings)));
+  const result = JSON.parse(execFileSync(process.execPath, [script, directory], { encoding: 'utf8' }));
+  const routes = result.concurrentSuccessfulClicksByRoute;
+  assert.equal(result.provider, 'deepseek');
+  assert.deepEqual(result.providerCohorts, ['deepseek']);
+  assert.equal(result.perFile[0].provider, 'deepseek');
+  assert.equal(routes.deepseekText.finalIntentToAction.count, 1);
+  assert.equal(routes.deepseekVision.finalIntentToAction.count, 1);
+  assert.equal(routes.geminiText.finalIntentToAction.count, 0);
+  assert.equal(routes.geminiVision.finalIntentToAction.count, 0);
+  assert.equal(result.acceptanceGate.provider, 'deepseek');
+  assert.equal(result.acceptanceGate.deepseekText, true);
+  assert.equal(result.acceptanceGate.deepseekVision, false);
+  assert.equal(result.acceptanceGate.geminiText, null);
+  assert.equal(result.acceptanceGate.geminiVision, null);
+  assert.match(result.acceptanceGate.target, /^DeepSeek /);
+});
+
+test('diagnostics summary refuses to pool explicit DeepSeek with legacy Gemini evidence', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuebolt-mixed-provider-summary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, 'a-legacy-gemini.json'), JSON.stringify(payload([action('gemini', 1000, 100)])));
+  writeFileSync(join(directory, 'b-deepseek.json'), JSON.stringify(providerPayload('deepseek', [action('deepseek', 2000, 200)])));
+  const result = spawnSync(process.execPath, [script, directory], { encoding: 'utf8' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Mixed provider evidence \(gemini and deepseek\)/);
+  assert.match(result.stderr, /summarize each provider separately/);
 });

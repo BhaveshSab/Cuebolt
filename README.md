@@ -2,9 +2,9 @@
 
 ## 🎬 Demo video
 
-[![Watch the Cuebolt live Windows walkthrough](docs/demo/cuebolt-demo-poster.jpg)](docs/demo/cuebolt-demo.mp4)
+[![Watch the Cuebolt live Windows walkthrough](docs/demo/cuebolt-demo-poster.jpg)](https://bhaveshsab.github.io/Cuebolt/demo/)
 
-**▶ [Watch the Cuebolt live walkthrough (1 min 10 s)](docs/demo/cuebolt-demo.mp4)** · Google Drive mirror: https://drive.google.com/file/d/1P2iyT72h9oh6kE0CsKbcB1QkT_2JXVpU/view?usp=sharing
+**▶ [Watch the Cuebolt live walkthrough (1 min 10 s)](https://bhaveshsab.github.io/Cuebolt/demo/)** · Google Drive mirror: https://drive.google.com/file/d/1P2iyT72h9oh6kE0CsKbcB1QkT_2JXVpU/view?usp=sharing
 
 Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card. The video lives in this repo at [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4).
 

@@ -1,14 +1,12 @@
 # Cuebolt — Operation Theater
 
-A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini or DeepSeek, Deepgram, and a Windows UI Automation helper.
+## 🎬 Demo video
 
-> **Live-verified on Windows with DeepSeek (2026-12-22):** `AGENT_MODEL_PROVIDER=deepseek`, model `deepseek-flash`, `DEEPSEEK_THINKING=disabled` (`reasoningTokens=0`), `DEEPSEEK_IMAGE_DETAIL=low`, endpoint `api.deepseek.com`, Deepgram `nova-3`, WebRTC and the C# Windows UI Automation helper. **Sub-second results:** `timeToFirstCommand` p95 **974 ms** sequential / **929 ms** concurrent / **834 ms** single-step text; single demo click **841 ms** final intent → native ack; local fast-path p95 **148 ms**. Concurrent streaming saves **193.6 ms mean (19.0%)** over sequential in 30+30 paired trials; Step 8 live trials: **30/30 task success, 0 wrong clicks**. Vision spatial prompts **3/3 correct**; barge-in corrections **10/10** with 0 abandoned-target clicks; 60 s idle uses **0 inferences / 0 tokens**. Model-routed `finalIntentToAction` p95 is above 1 s on the recorded runs (8A 1349/1125 ms, 8B text 1112 ms, vision 1413 ms); only allowlisted click/wait/screenshot execute.
->
-> See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
+[![Watch the Cuebolt live Windows walkthrough](docs/demo/cuebolt-demo-poster.jpg)](docs/demo/cuebolt-demo.mp4)
 
-## Demo video
+**▶ [Watch the Cuebolt live walkthrough (1 min 10 s)](docs/demo/cuebolt-demo.mp4)** · Google Drive mirror: https://drive.google.com/file/d/1P2iyT72h9oh6kE0CsKbcB1QkT_2JXVpU/view?usp=sharing
 
-Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card: [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4) · Google Drive mirror: https://drive.google.com/file/d/1P2iyT72h9oh6kE0CsKbcB1QkT_2JXVpU/view?usp=sharing
+Live 70-second Windows walkthrough with real microphone voice, full-screen capture, burned captions and a closing metrics card. The video lives in this repo at [`docs/demo/cuebolt-demo.mp4`](docs/demo/cuebolt-demo.mp4).
 
 Submission docs: [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`BENCHMARKS.md`](BENCHMARKS.md) · [`docs/Challenges_Faced_and_Solutions.docx`](docs/Challenges_Faced_and_Solutions.docx)
 
@@ -16,6 +14,12 @@ Submission docs: [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`BENCHMARKS.md`](BENCH
 - Act 2: voice “Click one plus two equals” → one stream, 4 clicks, first click **798 ms**, display `3`.
 - Act 3: spatial voice prompt → vision route (`imageDetail=low`), clicks `6` in 1128 ms.
 - Act 4: focus switches to browser mid-stream → 1 click executed, **3 queued clicks fenced, 0 stray clicks**.
+
+A concurrent computer-use agent prototype with four independent async loops—**observe, listen, infer, execute**—plus latest-frame backpressure, intent/UI fencing, a virtual demo, and a real-adapter path using a browser console, trusted local WebRTC host, Gemini or DeepSeek, Deepgram, and a Windows UI Automation helper.
+
+> **Live-verified on Windows with DeepSeek (2026-12-22):** `AGENT_MODEL_PROVIDER=deepseek`, model `deepseek-flash`, `DEEPSEEK_THINKING=disabled` (`reasoningTokens=0`), `DEEPSEEK_IMAGE_DETAIL=low`, endpoint `api.deepseek.com`, Deepgram `nova-3`, WebRTC and the C# Windows UI Automation helper. **Sub-second results:** `timeToFirstCommand` p95 **974 ms** sequential / **929 ms** concurrent / **834 ms** single-step text; single demo click **841 ms** final intent → native ack; local fast-path p95 **148 ms**. Concurrent streaming saves **193.6 ms mean (19.0%)** over sequential in 30+30 paired trials; Step 8 live trials: **30/30 task success, 0 wrong clicks**. Vision spatial prompts **3/3 correct**; barge-in corrections **10/10** with 0 abandoned-target clicks; 60 s idle uses **0 inferences / 0 tokens**. Model-routed `finalIntentToAction` p95 is above 1 s on the recorded runs (8A 1349/1125 ms, 8B text 1112 ms, vision 1413 ms); only allowlisted click/wait/screenshot execute.
+>
+> See [`docs/VALIDATION.md`](docs/VALIDATION.md) for the condition-by-condition acceptance checklist and [`docs/WINDOWS-RUNBOOK.md`](docs/WINDOWS-RUNBOOK.md) for the step-by-step PC verification procedure.
 
 ## Strengths and weaknesses at a glance
 

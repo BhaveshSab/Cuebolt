@@ -311,7 +311,7 @@ internal sealed class AgentBridge(TargetPolicy policy)
             int x = (int)Math.Round(bounds.Left + bounds.Width / 2);
             int y = (int)Math.Round(bounds.Top + bounds.Height / 2);
             AutomationElement? hit = AutomationElement.FromPoint(new Point(x, y));
-            if (!IsSelfOrAncestor(hit, element))
+            if (!IsSelfOrAncestor(hit, element) && !IsOpaqueAncestorHit(hit, element, target, fresh, x, y))
                 throw new StaleCommandException("Hit test does not resolve to the allowed target or its child");
 
             // Last synchronous fence immediately before SendInput. No await occurs in this process.
@@ -420,6 +420,63 @@ internal sealed class AgentBridge(TargetPolicy policy)
             current = TreeWalker.ControlViewWalker.GetParent(current);
         }
         return false;
+    }
+
+    private static bool IsAncestorOf(AutomationElement ancestor, AutomationElement target)
+    {
+        int[] ancestorId = ancestor.GetRuntimeId();
+        AutomationElement? current = target;
+        for (int depth = 0; current is not null && depth < 32; depth++)
+        {
+            if (current.GetRuntimeId().AsSpan().SequenceEqual(ancestorId)) return true;
+            current = TreeWalker.ControlViewWalker.GetParent(current);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Some providers (notably WinUI 3 / XAML islands) answer FromPoint with an
+    /// opaque content container that is an ancestor of the target instead of the
+    /// leaf control. Accept that only when the container covers the target and
+    /// the fresh snapshot proves the target (or one of its descendants) is the
+    /// unique smallest interactive element at the click point; any overlay the
+    /// provider does enumerate still fails closed, as does a tie.
+    /// </summary>
+    private static bool IsOpaqueAncestorHit(AutomationElement? hit, AutomationElement element, ElementSnapshot target, SnapshotResult fresh, int x, int y)
+    {
+        if (hit is null) return false;
+        try
+        {
+            if (hit.Current.IsOffscreen) return false;
+            Rect hitBounds = hit.Current.BoundingRectangle;
+            if (hitBounds.IsEmpty || hitBounds.Width <= 0 || hitBounds.Height <= 0) return false;
+            if (hitBounds.Left > target.Bounds.Left + 0.5 || hitBounds.Top > target.Bounds.Top + 0.5 ||
+                hitBounds.Right < target.Bounds.Right - 0.5 || hitBounds.Bottom < target.Bounds.Bottom - 0.5) return false;
+            if (!IsAncestorOf(hit, element)) return false;
+
+            ElementSnapshot? deepest = null;
+            int ties = 0;
+            foreach (ElementSnapshot candidate in fresh.Elements)
+            {
+                BoundsData bounds = candidate.Bounds;
+                if (x < bounds.Left || x > bounds.Right || y < bounds.Top || y > bounds.Bottom) continue;
+                double area = bounds.Area;
+                if (deepest is null || area < deepest.Bounds.Area - 0.01)
+                {
+                    deepest = candidate;
+                    ties = 1;
+                }
+                else if (Math.Abs(area - deepest.Bounds.Area) <= 0.01)
+                {
+                    ties++;
+                }
+            }
+            if (deepest is null || ties != 1) return false;
+            if (deepest.Id == target.Id && deepest.CompactId == target.CompactId) return true;
+            return deepest.Element is not null && IsSelfOrAncestor(deepest.Element, element);
+        }
+        catch (ElementNotAvailableException) { return false; }
+        catch (ArgumentException) { return false; }
     }
 
     private static string ComputeHash(SnapshotResult snapshot)

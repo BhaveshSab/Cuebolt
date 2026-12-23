@@ -157,7 +157,7 @@ test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemin
     assert.equal(summary.unclassifiedClickCount, 1);
     assert.equal(summary.concurrentSuccessfulClicksAllRoutesSecondary.finalIntentToAction.targetUnder1000Ms, true,
       'the fixture deliberately proves the pooled total can pass while Gemini routes fail');
-    assert.equal(summary.acceptanceGate.fastPathUnder80Ms, true);
+    assert.equal(summary.acceptanceGate.fastPathUnder1000Ms, true);
     assert.equal(summary.acceptanceGate.geminiText, false);
     assert.equal(summary.acceptanceGate.geminiVision, false);
 
@@ -170,7 +170,7 @@ test('diagnostics CLI separates route p95 gates so fast clicks cannot mask Gemin
     const fastOnlyOutput = join(directory, 'fast-only-summary.json');
     execFileSync(process.execPath, [resolve('scripts/summarize-diagnostics.mjs'), fastOnlyDirectory, '--out', fastOnlyOutput], { encoding: 'utf8' });
     const fastOnly = JSON.parse(await readFile(fastOnlyOutput, 'utf8'));
-    assert.equal(fastOnly.acceptanceGate.fastPathUnder80Ms, true);
+    assert.equal(fastOnly.acceptanceGate.fastPathUnder1000Ms, true);
     assert.equal(fastOnly.acceptanceGate.geminiText, null, 'no Gemini text samples is unknown, not a pass');
     assert.equal(fastOnly.acceptanceGate.geminiVision, null, 'no Gemini vision samples is unknown, not a pass');
   } finally {

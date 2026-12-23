@@ -56,7 +56,7 @@ The Node host also checks target allowlist, unique target identity, UI version, 
 2. Takes a fresh bounded foreground-window snapshot and requires a complete/stable traversal.
 3. Compares the request's expected SHA-256 semantic hash with the fresh tree, including window identity, original/compact element identity, metadata, enabled state, runtime ids, and physical bounds.
 4. Rejects missing or duplicate targets, changed compact mappings, disabled/offscreen elements, foreground changes, and bounds changes.
-5. Hit-tests the fresh center and requires the hit element to be the target or its descendant.
+5. Hit-tests the fresh center and requires the hit element to be the target or its descendant. When a provider's `AutomationElement.FromPoint` returns an opaque ancestor container instead of the leaf control (observed on WinUI 3 / XAML apps such as Windows 11 Paint, where `FromPoint` returns the content `Pane` for every control), the helper accepts the point only if that hit element is an ancestor covering the target and the fresh snapshot shows the target (or a descendant) is the unique smallest interactive element containing the click point. Ties, overlays enumerated by the provider, unrelated hit elements, and non-covering ancestors still fail closed.
 6. Repeats the bounds/enabled/foreground fence immediately before a three-event `SendInput` move/down/up sequence.
 
 A response means **input was injected**, not that the application completed the task. Physical input is not transactional: a user or application can still change the UI in the small interval between the final fence and `SendInput`. Human/input arbitration and post-action verification remain necessary.
